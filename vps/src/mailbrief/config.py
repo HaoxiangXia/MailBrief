@@ -72,6 +72,7 @@ class Settings:
     llm_base_url: str
     llm_api_key: str = field(repr=False)
     llm_model: str
+    llm_model_fallback: str = ""
     rules_path: Path = DEFAULT_RULES_PATH
     imap_cursor_path: Path = Path("imap_cursor.json")
     pending_limit: int = 50
@@ -102,6 +103,9 @@ class Settings:
         llm_base = _env("OPENAI_BASE_URL", "https://api.openai.com/v1")
         llm_key = _env("OPENAI_API_KEY") or _env("LLM_API_KEY")
         llm_model = _env("OPENAI_MODEL") or _env("LLM_MODEL")
+        llm_model_fallback = (
+            _env("OPENAI_MODEL_FALLBACK") or _env("LLM_MODEL_FALLBACK") or ""
+        )
         if not api_base:
             raise ConfigError("MAILBRIEF_API_BASE_URL is not set")
         if not api_token:
@@ -135,6 +139,7 @@ class Settings:
             llm_base_url=llm_base.rstrip("/"),
             llm_api_key=llm_key,
             llm_model=llm_model,
+            llm_model_fallback=llm_model_fallback,
             rules_path=Path(rules) if rules else DEFAULT_RULES_PATH,
             imap_cursor_path=cursor_path,
             pending_limit=_positive_int("MAILBRIEF_PENDING_LIMIT", 50),

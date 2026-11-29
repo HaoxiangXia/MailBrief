@@ -126,7 +126,12 @@ class LLMClient:
         }
 
     def _payload(
-        self, from_name: str, from_addr: str, subject: str, body: str
+        self,
+        model: str,
+        from_name: str,
+        from_addr: str,
+        subject: str,
+        body: str,
     ) -> dict[str, Any]:
         safe_name = _neutralize_delimiters(from_name)
         safe_addr = _neutralize_delimiters(from_addr)
@@ -138,7 +143,7 @@ class LLMClient:
             f"{_BODY_OPEN}\n{safe_body}\n{_BODY_CLOSE}"
         )
         return {
-            "model": self._settings.llm_model,
+            "model": model,
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": user},
@@ -153,15 +158,16 @@ class LLMClient:
                 self._url, json=payload, headers=self._headers()
             )
 
-    async def summarize(
+    async def _summarize_with_model(
         self,
+        model: str,
         *,
         from_name: str,
         from_addr: str,
         subject: str,
         body: str,
     ) -> LLMResult:
-        payload = self._payload(from_name, from_addr, subject, body)
+        payload = self._payload(model, from_name, from_addr, subject, body)
         attempts = self._settings.llm_max_attempts
         last_reason = "llm_failed"
         for attempt in range(attempts):
@@ -210,6 +216,40 @@ class LLMClient:
                     raise LLMError(last_reason) from exc
                 continue
         raise LLMError(last_reason)
+
+    async def summarize(
+        self,
+        *,
+        from_name: str,
+        from_addr: str,
+        subject: str,
+        body: str,
+    ) -> LLMResult:
+        primary = self._settings.llm_model
+        try:
+            return await self._summarize_with_model(
+                primary,
+                from_name=from_name,
+                from_addr=from_addr,
+                subject=subject,
+                body=body,
+            )
+        except LLMError as primary_error:
+            fallback = self._settings.llm_model_fallback
+            if not fallback or fallback == primary:
+                raise
+            try:
+                return await self._summarize_with_model(
+                    fallback,
+                    from_name=from_name,
+                    from_addr=from_addr,
+                    subject=subject,
+                    body=body,
+                )
+            except LLMError as fallback_error:
+                raise LLMError(
+                    f"{primary_error.reason};fallback={fallback_error.reason}"
+                ) from fallback_error
 
     def _backoff(self, attempt: int) -> float:
         return self._settings.llm_backoff_base * (2**attempt)

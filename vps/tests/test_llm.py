@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 import httpx
 import pytest
@@ -168,6 +169,123 @@ def test_429_5xx_backoff_is_exponential() -> None:
     result = _run(scenario())
     assert result.category == "info"
     assert sleeps == [0.01, 0.02]
+
+
+def test_falls_back_to_secondary_model_on_primary_error() -> None:
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        calls.append(payload["model"])
+        if payload["model"] == "primary-model":
+            return httpx.Response(400, json={"error": "model not allowed"})
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": '{"category":"info","one_line_summary":"fallback ok","action_needed":false}'
+                        }
+                    }
+                ]
+            },
+        )
+
+    settings = _settings(
+        "http://test.local/v1",
+        llm_model="primary-model",
+        llm_model_fallback="fallback-model",
+    )
+
+    async def scenario():
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ) as http:
+            client = LLMClient(settings, client=http)
+            return await client.summarize(
+                from_name="QA",
+                from_addr="qa@example.com",
+                subject="S",
+                body="B",
+            )
+
+    result = _run(scenario())
+    assert result.one_line_summary == "fallback ok"
+    assert calls == ["primary-model", "fallback-model"]
+
+
+def test_primary_success_does_not_call_fallback() -> None:
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(request.content)["model"])
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": '{"category":"info","one_line_summary":"primary ok","action_needed":false}'
+                        }
+                    }
+                ]
+            },
+        )
+
+    settings = _settings(
+        "http://test.local/v1",
+        llm_model="primary-model",
+        llm_model_fallback="fallback-model",
+    )
+
+    async def scenario():
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ) as http:
+            client = LLMClient(settings, client=http)
+            return await client.summarize(
+                from_name="QA",
+                from_addr="qa@example.com",
+                subject="S",
+                body="B",
+            )
+
+    result = _run(scenario())
+    assert result.one_line_summary == "primary ok"
+    assert calls == ["primary-model"]
+
+
+def test_fallback_failure_reports_both_models() -> None:
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(request.content)["model"])
+        return httpx.Response(400, json={"error": "model not allowed"})
+
+    settings = _settings(
+        "http://test.local/v1",
+        llm_model="primary-model",
+        llm_model_fallback="fallback-model",
+    )
+
+    async def scenario():
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ) as http:
+            client = LLMClient(settings, client=http)
+            with pytest.raises(LLMError) as raised:
+                await client.summarize(
+                    from_name="QA",
+                    from_addr="qa@example.com",
+                    subject="S",
+                    body="B",
+                )
+            return raised.value.reason
+
+    reason = _run(scenario())
+    assert calls == ["primary-model", "fallback-model"]
+    assert reason == "llm_http_400;fallback=llm_http_400"
 
 
 def test_concurrency_never_exceeds_five() -> None:
