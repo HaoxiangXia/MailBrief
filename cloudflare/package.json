@@ -1,0 +1,22 @@
+{
+  "name": "mailbrief-cloudflare",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "MailBrief Phase 1: Cloudflare Email Worker + D1 edge cache",
+  "scripts": {
+    "test": "vitest run",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:migrate:local": "wrangler d1 migrations apply mailbrief --local",
+    "db:migrate:remote": "wrangler d1 migrations apply mailbrief --remote"
+  },
+  "dependencies": {
+    "postal-mime": "^4.2.1"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-pool-workers": "^0.23.0",
+    "vitest": "4.1.12",
+    "wrangler": "^4.169.0"
+  }
+}

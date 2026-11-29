@@ -1,0 +1,25 @@
+# Secrets — never commit
+deploy/.env
+.env
+.env.*
+!.env.example
+.devvars
+.dev.vars
+*.pem
+*.key
+
+# Wrangler local state
+.wrangler/
+node_modules/
+cloudflare/.wrangler.deploy.toml
+
+# VPS runtime state
+imap_cursor.json
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/

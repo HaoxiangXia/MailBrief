@@ -1,0 +1,40 @@
+# MailBrief Telegram bot (Phase 3).
+#
+# The installer substitutes @ROOT@, @STATE_DIR@ and @USER@ before installing,
+# or install manually:
+#   sudo bash deploy/install-vps.sh --install-bot
+#
+# One process serves long-poll /mail, /last and, when MAILBRIEF_TRIGGER_PORT is
+# set in deploy/.env, the bearer-authenticated POST /trigger endpoint. It shares
+# the fcntl.flock file with cron at @STATE_DIR@/mailbrief.lock, so /mail and
+# scheduled runs never push concurrently. ProtectSystem=strict makes the rest
+# of the filesystem read-only; the lock must therefore live in ReadWritePaths.
+# Do not enable PrivateTmp: it would hide /tmp but the lock is in the state dir.
+[Unit]
+Description=MailBrief Telegram bot (/mail, /last, optional HTTP trigger)
+Documentation=file://@ROOT@/docs/phase3.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@ROOT@/vps
+EnvironmentFile=@ROOT@/deploy/.env
+Environment=MAILBRIEF_LOCK_PATH=@STATE_DIR@/mailbrief.lock
+# EnvironmentFile= values override Environment= in systemd, so the shell export
+# guarantees the shared state-dir lock even if deploy/.env still says /tmp.
+ExecStart=/bin/sh -c 'export MAILBRIEF_LOCK_PATH=@STATE_DIR@/mailbrief.lock; exec @ROOT@/vps/.venv/bin/python -m mailbrief.bot'
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+# Idle import baseline measured at ~25 MB, /mail peak ~50 MB (see docs/phase3.md).
+# Keep the cap above the measured /mail peak, otherwise a manual command is killed.
+MemoryMax=128M
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=@STATE_DIR@
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,102 @@
+# MailBrief single rule center (PRD §3.2 F2.2).
+#
+# This file is hot-reloadable: the VPS checks its mtime/size on every pipeline
+# run, so edits take effect without redeploying the Worker or restarting cron.
+# All patterns are case-insensitive Python regular expressions unless noted.
+# Keywords are literal substrings, matched case-insensitively.
+#
+# Order is meaningful: L1 noise is evaluated before L2 privacy. Pattern order
+# in `redaction.categories` is the tie-breaker for overlapping L3 entities
+# (ID before CARD because an 18-digit Chinese ID is also a digit run).
+
+version: 1
+
+noise:
+  sender_patterns:
+    - '(?i)(^|[.@+-])(deals?|promos?|offers?|marketing|newsletter|mailer|ads?)([.@+-]|$)'
+    - '(?i)no-?reply@(?:news|marketing|promo)\.'
+    - '(?i)^(?:news|promo|deals|marketing)@'
+  domain_patterns:
+    - '(?i)(^|\.)(mailchimp\.com|sendgrid\.net|shopnow\.example|promo\.example)$'
+  subject_keywords:
+    - 'unsubscribe'
+    - 'newsletter'
+    - '限时优惠'
+    - '限时特惠'
+    - '促销'
+    - '秒杀'
+    - '% off'
+    - '折扣'
+    - '广告'
+  body_keywords:
+    - 'unsubscribe'
+    - '退订'
+    - '优惠券'
+    - '限时优惠'
+
+privacy:
+  sender_patterns:
+    - '(?i)(^|[.@+-])(bill|billing|statements?|tax|taxes|payroll|salary|hr|contracts?)([.@+-]|$)'
+    - '(?i)@(?:bank|banking|paypal|alipay|stripe|icbc|cmb|ccb|boc)\b'
+  domain_patterns:
+    - '(?i)(^|\.)(bank|banking|paypal|alipay|stripe)\.'
+  subject_keywords:
+    - '账单'
+    - '信用卡'
+    - '还款'
+    - '工资'
+    - '薪资'
+    - '税单'
+    - '合同'
+    - 'bank statement'
+    - 'credit card'
+    - 'invoice'
+    - 'payroll'
+    - 'salary'
+    - 'tax return'
+  body_keywords:
+    - '信用卡'
+    - '银行卡'
+    - '账户余额'
+    - '还款'
+    - '工资'
+    - '薪资'
+    - '合同编号'
+    - 'tax return'
+    - 'social security'
+    - 'routing number'
+    - 'iban'
+
+redaction:
+  categories:
+    PHONE:
+      patterns:
+        - '(?<!\d)(?:\+?86[- ]?)?1[3-9]\d{9}(?!\d)'
+    ID:
+      patterns:
+        - '(?<!\d)(?:[1-8]\d{5})(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)'
+    CARD:
+      patterns:
+        - '(?<!\d)(?:\d[ -]?){15,18}\d(?!\d)'
+    SECRET:
+      patterns:
+        - '(?i)\bsk-[A-Za-z0-9_-]{16,}'
+        - '(?i)\bgh[pousr]_[A-Za-z0-9]{20,}'
+        - '(?i)\bAKIA[0-9A-Z]{16}\b'
+        - '(?i)\bbearer\s+(?P<value>[A-Za-z0-9._~+/=-]{16,})'
+        - '(?i)\b(?:api[_-]?key|apikey|secret[_-]?key|access[_-]?token|auth[_-]?token)\s*[:=]\s*["'']?(?P<value>[A-Za-z0-9_\-+/=.]{16,})'
+  url_param_pattern: '(?i)(?P<prefix>[?&](?:token|key|api[_-]?key|apikey|secret|sig|signature|auth|access_token|password|session|sessionid)=)(?P<value>[^&\s"''<>]+)'
+  url_secret_category: SECRET
+
+budget:
+  max_chars: 3000
+  lead_chars: 2500
+  tail_chars: 500
+  separator: "\n\n[... 中间内容已截断 ...]\n\n"
+
+folding:
+  reply_prefixes:
+    - 're:'
+    - '回复:'
+    - '回复：'
+  storm_annotation: '（同主题共 {count} 封）'
