@@ -17,6 +17,14 @@ cloudflare/.wrangler.deploy.toml
 imap_cursor.json
 *.log
 
+# v2 local state (metadata only; never commit)
+data/*.db
+data/*.db-*
+data/outlook_token.json
+vps/data/*.db
+vps/data/*.db-*
+vps/data/outlook_token.json
+
 # Python
 __pycache__/
 *.py[cod]
