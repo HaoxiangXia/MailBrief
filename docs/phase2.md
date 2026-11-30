@@ -172,7 +172,8 @@ cp deploy/env.example deploy/.env
 chmod 600 deploy/.env
 # Fill API_TOKEN, MAILBRIEF_API_BASE_URL, OPENAI_API_KEY/OPENAI_BASE_URL/OPENAI_MODEL
 # (+ optional OPENAI_MODEL_FALLBACK).
-# Optional IMAP: IMAP_ENABLED=1, IMAP_ACCOUNT/HOST/PORT/USER/PASSWORD/MAILBOX.
+# v2 pull sources: GMAIL_IMAP_* and QQ_IMAP_*; Outlook client via
+# OUTLOOK_CLIENT_ID + `uv run mailbrief auth-outlook`.
 
 bash deploy/install-vps.sh --dry-run
 bash deploy/install-vps.sh                  # uv sync --frozen + state dir

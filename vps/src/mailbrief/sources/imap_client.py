@@ -1,0 +1,455 @@
+"""Read-only Gmail/QQ IMAP source with two-step body fetching."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import imaplib
+import quopri
+import re
+import time
+from datetime import datetime, timezone
+from email import policy
+from email.header import decode_header, make_header
+from email.parser import BytesParser
+from email.utils import getaddresses, parseaddr, parsedate_to_datetime
+from typing import Any, Callable, Protocol
+
+from ..config import ImapAccountConfig
+from .base import EmailItem, SourceError, SourceFetchResult, synthetic_message_id
+
+MAX_BODY_BYTES = 64 * 1024
+_SIZE_RE = re.compile(rb"RFC822\.SIZE\s+(\d+)", re.IGNORECASE)
+
+
+class ImapClientLike(Protocol):
+    def login(self, user: str, password: str) -> tuple[str, list[Any]]: ...
+    def select(self, mailbox: str = "INBOX", readonly: bool = False) -> tuple[str, list[Any]]: ...
+    def response(self, code: str) -> tuple[str, list[Any]]: ...
+    def uid(self, command: str, *args: Any) -> tuple[str, list[Any]]: ...
+    def logout(self) -> tuple[str, list[Any]]: ...
+
+
+def _decode_header(value: str | None) -> str | None:
+    if not value:
+        return None
+    try:
+        return str(make_header(decode_header(value)))
+    except (UnicodeDecodeError, LookupError):
+        return value
+
+
+def _parse_imap_value(text: str, index: int) -> tuple[Any, int]:
+    while index < len(text) and text[index].isspace():
+        index += 1
+    if index >= len(text):
+        return None, index
+    char = text[index]
+    if char == "(":
+        index += 1
+        values: list[Any] = []
+        while index < len(text):
+            while index < len(text) and text[index].isspace():
+                index += 1
+            if index >= len(text):
+                break
+            if text[index] == ")":
+                return values, index + 1
+            value, index = _parse_imap_value(text, index)
+            values.append(value)
+        return values, index
+    if char == '"':
+        index += 1
+        chars: list[str] = []
+        while index < len(text):
+            if text[index] == "\\" and index + 1 < len(text):
+                chars.append(text[index + 1])
+                index += 2
+                continue
+            if text[index] == '"':
+                return "".join(chars), index + 1
+            chars.append(text[index])
+            index += 1
+        return "".join(chars), index
+    start = index
+    while index < len(text) and not text[index].isspace() and text[index] not in "()":
+        index += 1
+    atom = text[start:index]
+    if atom.upper() == "NIL":
+        return None, index
+    if atom.isdigit():
+        return int(atom), index
+    return atom, index
+
+
+def _parse_bodystructure(text: str) -> list[Any]:
+    marker = text.upper().find("BODYSTRUCTURE")
+    if marker < 0:
+        raise SourceError("imap", "bodystructure_missing")
+    start = text.find("(", marker)
+    if start < 0:
+        raise SourceError("imap", "bodystructure_missing")
+    value, _ = _parse_imap_value(text, start)
+    if not isinstance(value, list):
+        raise SourceError("imap", "bodystructure_invalid")
+    return value
+
+
+def _param(value: Any, name: str) -> str | None:
+    if not isinstance(value, list):
+        return None
+    wanted = name.lower()
+    for index in range(0, len(value) - 1, 2):
+        key = value[index]
+        if isinstance(key, str) and key.lower() == wanted:
+            return value[index + 1] if isinstance(value[index + 1], str) else None
+    return None
+
+
+def _contains_token(value: Any, token: str) -> bool:
+    if isinstance(value, str):
+        return value.lower() == token
+    if isinstance(value, list):
+        return any(_contains_token(item, token) for item in value)
+    return False
+
+
+def _is_part(value: Any) -> bool:
+    return (
+        isinstance(value, list)
+        and len(value) >= 2
+        and isinstance(value[0], str)
+        and isinstance(value[1], str)
+    )
+
+
+def _collect_filenames(value: Any) -> list[str]:
+    names: list[str] = []
+    if isinstance(value, list):
+        if _is_part(value) and _contains_token(value, "inline"):
+            return names
+        for index, item in enumerate(value):
+            if isinstance(item, str) and item.lower() in {"name", "filename"}:
+                if index + 1 < len(value) and isinstance(value[index + 1], str):
+                    name = _decode_header(value[index + 1]) or value[index + 1]
+                    if name not in names:
+                        names.append(name)
+            else:
+                for nested in _collect_filenames(item):
+                    if nested not in names:
+                        names.append(nested)
+    return names
+
+
+def _walk_parts(
+    node: Any,
+    prefix: str,
+    text_parts: list[tuple[str, str, Any]],
+) -> None:
+    if not isinstance(node, list) or not node:
+        return
+    if isinstance(node[0], list):
+        # Multipart BODYSTRUCTURE: child parts are the leading list items.
+        for index, child in enumerate(node, start=1):
+            if isinstance(child, list):
+                _walk_parts(
+                    child,
+                    f"{prefix}.{index}" if prefix else str(index),
+                    text_parts,
+                )
+        return
+    if len(node) >= 2 and isinstance(node[0], str) and isinstance(node[1], str):
+        kind = f"{node[0]}/{node[1]}".lower()
+        if kind in {"text/plain", "text/html"}:
+            text_parts.append((prefix or "1", kind, node))
+
+
+def _body_plan(
+    structure: list[Any],
+) -> tuple[str, str, tuple[str, ...], str | None, str | None]:
+    text_parts: list[tuple[str, str, Any]] = []
+    _walk_parts(structure, "", text_parts)
+    chosen = next((part for part in text_parts if part[1] == "text/plain"), None)
+    if chosen is None:
+        chosen = next((part for part in text_parts if part[1] == "text/html"), None)
+    names = tuple(_collect_filenames(structure))
+    if chosen is None:
+        return "", "text", names, None, None
+    part_id, kind, node = chosen
+    charset = None
+    if len(node) >= 3:
+        charset = _param(node[2], "charset")
+    transfer_encoding = (
+        node[5] if len(node) > 5 and isinstance(node[5], str) else None
+    )
+    return (
+        part_id,
+        "html" if kind == "text/html" else "text",
+        names,
+        charset,
+        transfer_encoding,
+    )
+
+
+def _response_bytes(data: list[Any]) -> bytes:
+    for item in data or []:
+        if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], bytes):
+            prefix = item[0] if isinstance(item[0], bytes) else b""
+            upper = prefix.upper()
+            if (
+                not prefix
+                or b"BODY[HEADER]" in upper
+                or b"BODY[]" in upper
+                or b"BODY[" in upper
+                or b"BODYSTRUCTURE" in upper
+            ):
+                return item[1]
+        if isinstance(item, bytes):
+            upper = item.upper()
+            if (
+                b"BODY[" in upper
+                or b"BODYSTRUCTURE" in upper
+                or b"RFC822.SIZE" in upper
+            ):
+                continue
+            return item
+    return b""
+
+
+def _response_meta(data: list[Any]) -> bytes:
+    fragments: list[bytes] = []
+    for item in data or []:
+        if isinstance(item, tuple) and item and isinstance(item[0], bytes):
+            fragments.append(item[0])
+        elif isinstance(item, bytes):
+            fragments.append(item)
+    return b" ".join(fragments)
+
+
+def _decode_body(raw: bytes, transfer_encoding: str | None, charset: str | None) -> str:
+    data = raw[:MAX_BODY_BYTES]
+    encoding = (transfer_encoding or "").upper()
+    try:
+        if encoding == "BASE64":
+            data = base64.b64decode(data + b"===", validate=False)
+        elif encoding == "QUOTED-PRINTABLE":
+            data = quopri.decodestring(data)
+    except Exception:
+        data = raw[:MAX_BODY_BYTES]
+    try:
+        return data.decode(charset or "utf-8", "replace")
+    except LookupError:
+        return data.decode("utf-8", "replace")
+
+
+class ImapSource:
+    account: str
+
+    def __init__(
+        self,
+        config: ImapAccountConfig,
+        *,
+        client_factory: Callable[[], ImapClientLike] | None = None,
+        clock: Callable[[], float] = time.time,
+    ):
+        self.config = config
+        self.account = config.account
+        self._client_factory = client_factory or (
+            lambda: imaplib.IMAP4_SSL(config.host, config.port, timeout=30)
+        )
+        self._clock = clock
+
+    @staticmethod
+    def _uidvalidity(client: ImapClientLike) -> int:
+        status, data = client.response("UIDVALIDITY")
+        if status not in {"OK", "UIDVALIDITY"}:
+            raise SourceError("imap", "uidvalidity_missing")
+        for item in data or []:
+            match = re.search(rb"\d+", item if isinstance(item, bytes) else str(item).encode())
+            if match:
+                return int(match.group(0))
+        raise SourceError("imap", "uidvalidity_missing")
+
+    @staticmethod
+    def _search(client: ImapClientLike, query: str) -> list[int]:
+        status, data = client.uid("SEARCH", query)
+        if status != "OK":
+            raise SourceError("imap", "search_failed")
+        uids: list[int] = []
+        for item in data or []:
+            text = item.decode("ascii", "ignore") if isinstance(item, bytes) else str(item)
+            uids.extend(int(value) for value in re.findall(r"\d+", text))
+        return sorted(set(uids))
+
+    def _latest_uid(self, client: ImapClientLike) -> int:
+        uids = self._search(client, "ALL")
+        return max(uids) if uids else 0
+
+    def _parse_headers(self, raw: bytes, size: int) -> tuple[str, str, str | None, tuple[str, ...], str | None, int]:
+        message = BytesParser(policy=policy.default).parsebytes(raw)
+        raw_from = str(message.get("From") or "")
+        from_name, from_addr = parseaddr(raw_from)
+        to_addrs = tuple(
+            address for _, address in getaddresses([str(message.get("To") or "")])
+            if address
+        )
+        subject = _decode_header(str(message.get("Subject") or ""))
+        message_id = str(message.get("Message-ID") or "").strip()
+        date_header = message.get("Date")
+        received_at = int(self._clock())
+        if date_header:
+            try:
+                received_at = int(parsedate_to_datetime(str(date_header)).timestamp())
+            except (TypeError, ValueError, OverflowError):
+                pass
+        if not message_id:
+            message_id = synthetic_message_id(
+                from_addr=from_addr,
+                to_addrs=to_addrs,
+                subject=subject,
+                received_at=received_at,
+                size=size,
+            )
+        return message_id, from_addr, _decode_header(from_name), to_addrs, subject, received_at
+
+    def _fetch_message(self, client: ImapClientLike, uid: int) -> EmailItem:
+        status, data = client.uid(
+            "FETCH",
+            str(uid),
+            "(BODYSTRUCTURE BODY.PEEK[HEADER] RFC822.SIZE)",
+        )
+        if status != "OK":
+            raise SourceError("imap", "fetch_structure_failed")
+        meta = _response_meta(list(data or []))
+        header = _response_bytes(list(data or []))
+        if not meta or not header:
+            raise SourceError("imap", "fetch_structure_missing")
+        structure = _parse_bodystructure(meta.decode("utf-8", "replace"))
+        (
+            part_id,
+            body_format,
+            attachment_names,
+            charset,
+            transfer_encoding,
+        ) = _body_plan(structure)
+        size_match = _SIZE_RE.search(meta)
+        size = int(size_match.group(1)) if size_match else 0
+
+        body = b""
+        if part_id:
+            status, body_data = client.uid(
+                "FETCH", str(uid), f"(BODY.PEEK[{part_id}])"
+            )
+            if status != "OK":
+                raise SourceError("imap", "fetch_body_failed")
+            body = _response_bytes(list(body_data or []))
+        text = _decode_body(body, transfer_encoding, charset) if body else ""
+        (
+            message_id,
+            from_addr,
+            from_name,
+            to_addrs,
+            subject,
+            received_at,
+        ) = self._parse_headers(header, size)
+        return EmailItem(
+            account=self.account,
+            message_id=message_id,
+            from_addr=from_addr,
+            from_name=from_name,
+            to_addrs=to_addrs,
+            subject=subject,
+            received_at=received_at,
+            body_text=text,
+            body_format=body_format,
+            has_attachments=bool(attachment_names),
+            attachment_names=attachment_names,
+            size=size,
+            source_uid=str(uid),
+        )
+
+    def _fetch_sync(
+        self,
+        cursor: str | None,
+        uidvalidity: str | None,
+        last_sync_at: int | None,
+    ) -> SourceFetchResult:
+        client = self._client_factory()
+        now = int(self._clock())
+        try:
+            status, _ = client.login(
+                self.config.username, self.config.password
+            )
+            if status != "OK":
+                raise SourceError(self.account, "login_failed")
+            status, _ = client.select(self.config.mailbox, readonly=True)
+            if status != "OK":
+                raise SourceError(self.account, "examine_failed")
+            current_uidvalidity = str(self._uidvalidity(client))
+
+            if cursor is None:
+                latest = self._latest_uid(client)
+                return SourceFetchResult(
+                    account=self.account,
+                    next_cursor=str(latest),
+                    uidvalidity=current_uidvalidity,
+                    last_sync_at=now,
+                )
+
+            reset = uidvalidity != current_uidvalidity
+            if reset:
+                if last_sync_at is None:
+                    latest = self._latest_uid(client)
+                    return SourceFetchResult(
+                        account=self.account,
+                        next_cursor=str(latest),
+                        uidvalidity=current_uidvalidity,
+                        last_sync_at=now,
+                    )
+                date = datetime.fromtimestamp(
+                    last_sync_at, timezone.utc
+                ).strftime("%d-%b-%Y")
+                uids = self._search(client, f"SINCE {date}")
+                previous_last_uid = 0
+            else:
+                previous_last_uid = int(cursor)
+                uids = [
+                    uid
+                    for uid in self._search(
+                        client, f"UID {previous_last_uid + 1}:*"
+                    )
+                    if uid > previous_last_uid
+                ]
+
+            items = tuple(self._fetch_message(client, uid) for uid in uids)
+            next_uid = max(uids) if uids else previous_last_uid
+            return SourceFetchResult(
+                account=self.account,
+                items=items,
+                next_cursor=str(next_uid),
+                uidvalidity=current_uidvalidity,
+                last_sync_at=now,
+            )
+        except SourceError:
+            raise
+        except (imaplib.IMAP4.error, OSError, ValueError) as exc:
+            raise SourceError(self.account, f"imap_error:{type(exc).__name__}") from exc
+        finally:
+            try:
+                client.logout()
+            except Exception:
+                pass
+
+    async def fetch(
+        self,
+        cursor: str | None,
+        *,
+        uidvalidity: str | None = None,
+        last_sync_at: int | None = None,
+    ) -> SourceFetchResult:
+        return await asyncio.to_thread(
+            self._fetch_sync, cursor, uidvalidity, last_sync_at
+        )
+
+
+__all__ = ["ImapSource", "MAX_BODY_BYTES"]

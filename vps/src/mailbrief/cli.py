@@ -11,13 +11,20 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
+from pathlib import Path
 
-from .config import ConfigError, Settings
+from .config import ConfigError, PACKAGE_ROOT, Settings, _env
 from .llm import LLMError
 from .pipeline import Pipeline
 from .push import JobResult, run_once
 from .rules_engine import RuleLoadError
+from .sources.outlook_auth import (
+    CONSUMERS_AUTHORITY,
+    OutlookAuthRequired,
+    OutlookTokenCache,
+)
 from .worker_api import WorkerAPIError
 
 EXIT_OK = 0
@@ -48,7 +55,37 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--limit", type=int, default=None)
     run.add_argument("--briefing-id", default=None)
     run.add_argument("--dry-run", action="store_true")
+    sub.add_parser(
+        "auth-outlook",
+        help="authorize Outlook.com with device code and cache the token",
+    )
     return parser
+
+
+def _auth_outlook() -> int:
+    client_id = (os.environ.get("OUTLOOK_CLIENT_ID") or "").strip()
+    if not client_id:
+        print(
+            "mailbrief: OUTLOOK_CLIENT_ID is not set; create an Entra app "
+            "registration for personal Microsoft accounts",
+            file=sys.stderr,
+        )
+        return EXIT_CONFIG
+    data_dir = Path(
+        _env("MAILBRIEF_DATA_DIR") or str(PACKAGE_ROOT / "data")
+    )
+    token_path = Path(
+        _env("OUTLOOK_TOKEN_PATH") or str(data_dir / "outlook_token.json")
+    )
+    authority = _env("OUTLOOK_AUTHORITY") or CONSUMERS_AUTHORITY
+    try:
+        cache = OutlookTokenCache(client_id, token_path, authority=authority)
+        cache.device_code_login()
+    except OutlookAuthRequired as exc:
+        print(f"mailbrief: Outlook authorization failed: {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+    print(f"mailbrief: Outlook token cached at {token_path}")
+    return EXIT_OK
 
 
 def _exit_code(result: JobResult) -> int:
@@ -107,6 +144,8 @@ def main(argv: list[str] | None = None) -> int:
     if not args.once and not args.command:
         parser.print_help()
         return EXIT_CONFIG
+    if args.command == "auth-outlook":
+        return _auth_outlook()
     if args.command == "run":
         trigger = args.trigger
         limit = args.limit

@@ -65,6 +65,41 @@ def _nonnegative_int(name: str, default: int) -> int:
     return value
 
 
+def _imap_account(
+    prefix: str, account: str, default_host: str
+) -> ImapAccountConfig | None:
+    user = _env(f"{prefix}_IMAP_USER")
+    password = _env(f"{prefix}_IMAP_PASSWORD")
+    if not user or not password:
+        return None
+    return ImapAccountConfig(
+        account=account,
+        host=_env(f"{prefix}_IMAP_HOST", default_host) or default_host,
+        port=_positive_int(f"{prefix}_IMAP_PORT", 993),
+        username=user,
+        password=password,
+        mailbox=_env(f"{prefix}_IMAP_MAILBOX", "INBOX") or "INBOX",
+    )
+
+
+def _load_imap_accounts() -> tuple[ImapAccountConfig, ...]:
+    accounts = (
+        _imap_account("GMAIL", "gmail", "imap.gmail.com"),
+        _imap_account("QQ", "qq", "imap.qq.com"),
+    )
+    return tuple(account for account in accounts if account is not None)
+
+
+@dataclass(frozen=True)
+class ImapAccountConfig:
+    account: str
+    host: str
+    port: int
+    username: str
+    password: str = field(repr=False)
+    mailbox: str = "INBOX"
+
+
 @dataclass(frozen=True)
 class Settings:
     api_base_url: str
@@ -73,6 +108,13 @@ class Settings:
     llm_api_key: str = field(repr=False)
     llm_model: str
     llm_model_fallback: str = ""
+    # v2 local state and sources.
+    data_dir: Path = PACKAGE_ROOT / "data"
+    db_path: Path = PACKAGE_ROOT / "data" / "mailbrief.db"
+    outlook_client_id: str = ""
+    outlook_authority: str = "https://login.microsoftonline.com/consumers"
+    outlook_token_path: Path = PACKAGE_ROOT / "data" / "outlook_token.json"
+    imap_accounts: tuple[ImapAccountConfig, ...] = ()
     rules_path: Path = DEFAULT_RULES_PATH
     imap_cursor_path: Path = Path("imap_cursor.json")
     pending_limit: int = 50
@@ -124,6 +166,23 @@ class Settings:
             else Path(state_dir or ".") / "imap_cursor.json"
         )
 
+        data_dir = Path(
+            _env("MAILBRIEF_DATA_DIR", str(PACKAGE_ROOT / "data"))
+            or PACKAGE_ROOT / "data"
+        )
+        db_path = Path(
+            _env("MAILBRIEF_DB_PATH", str(data_dir / "mailbrief.db"))
+            or data_dir / "mailbrief.db"
+        )
+        outlook_token_path = Path(
+            _env("OUTLOOK_TOKEN_PATH", str(data_dir / "outlook_token.json"))
+            or data_dir / "outlook_token.json"
+        )
+        outlook_client_id = _env("OUTLOOK_CLIENT_ID", "") or ""
+        outlook_authority = _env(
+            "OUTLOOK_AUTHORITY", "https://login.microsoftonline.com/consumers"
+        ) or "https://login.microsoftonline.com/consumers"
+
         lock = _env("MAILBRIEF_LOCK_PATH")
         trigger_port = _nonnegative_int("MAILBRIEF_TRIGGER_PORT", 0)
         trigger_token = _env("MAILBRIEF_TRIGGER_TOKEN", "")
@@ -140,6 +199,12 @@ class Settings:
             llm_api_key=llm_key,
             llm_model=llm_model,
             llm_model_fallback=llm_model_fallback,
+            data_dir=data_dir,
+            db_path=db_path,
+            outlook_client_id=outlook_client_id,
+            outlook_authority=outlook_authority,
+            outlook_token_path=outlook_token_path,
+            imap_accounts=_load_imap_accounts(),
             rules_path=Path(rules) if rules else DEFAULT_RULES_PATH,
             imap_cursor_path=cursor_path,
             pending_limit=_positive_int("MAILBRIEF_PENDING_LIMIT", 50),
