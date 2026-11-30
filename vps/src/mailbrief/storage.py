@@ -280,6 +280,37 @@ class Storage:
             cursors_written=len(cursors),
         )
 
+    def save_cursors(self, cursors: Sequence[SyncCursor]) -> int:
+        """Persist cursors without a briefing (e.g. first-run history skip)."""
+        now = int(time.time())
+        with self._conn:
+            for cursor in cursors:
+                if not cursor.account or not cursor.protocol:
+                    raise ValueError("cursor account and protocol must be non-empty")
+                self._conn.execute(
+                    """
+                    INSERT INTO sync_cursors (
+                        account, protocol, cursor_value, uidvalidity,
+                        last_sync_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(account) DO UPDATE SET
+                        protocol = excluded.protocol,
+                        cursor_value = excluded.cursor_value,
+                        uidvalidity = excluded.uidvalidity,
+                        last_sync_at = excluded.last_sync_at,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        cursor.account,
+                        cursor.protocol,
+                        cursor.cursor_value,
+                        cursor.uidvalidity,
+                        cursor.last_sync_at,
+                        cursor.updated_at or now,
+                    ),
+                )
+        return len(cursors)
+
     def latest_briefing(self) -> BriefingRecord | None:
         row = self._conn.execute(
             "SELECT * FROM briefings ORDER BY created_at DESC, rowid DESC LIMIT 1"

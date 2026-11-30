@@ -85,8 +85,15 @@ class Bot:
         if result.status == "ack_failed":
             await self._reply(chat_id, f"⚠️ 已推送但确认失败：{result.error or 'unknown'}")
             return
-        if stats is None or stats.total == 0:
+        if stats is None or (stats.total == 0 and not stats.source_errors):
             await self._reply(chat_id, "📭 暂无待处理邮件")
+            return
+        if stats.total == 0 and stats.source_errors:
+            await self._reply(
+                chat_id,
+                "⚠️ 同步源异常，已推送告警简报："
+                + "；".join(stats.source_errors),
+            )
             return
         await self._reply(
             chat_id,
@@ -96,21 +103,42 @@ class Bot:
         )
 
     async def _handle_last(self, chat_id: int | str) -> None:
-        from .worker_api import WorkerAPI, WorkerAPIError
+        content: str | None = None
+        if self.settings.db_path.exists():
+            try:
+                from .storage import Storage
 
-        try:
-            async with WorkerAPI(self.settings) as api:
-                latest = await api.fetch_latest_briefing()
-        except WorkerAPIError as exc:
-            await self._reply(chat_id, f"⚠️ 读取简报失败：{exc}")
-            return
-        if latest.briefing is None or not latest.briefing.content_text:
-            await self._reply(chat_id, "📭 暂无历史简报")
-            return
-        try:
-            await self._telegram.send_plain(
-                latest.briefing.content_text, chat_id=chat_id
+                with Storage(self.settings.db_path) as storage:
+                    latest = storage.latest_briefing()
+                content = latest.content_text if latest else None
+            except Exception as exc:
+                logger.warning(
+                    "bot: local briefing read failed: %s", type(exc).__name__
+                )
+                await self._reply(chat_id, "⚠️ 读取简报失败")
+                return
+            if not content:
+                await self._reply(chat_id, "📭 暂无历史简报")
+                return
+        else:
+            from .worker_api import WorkerAPI, WorkerAPIError
+
+            try:
+                async with WorkerAPI(self.settings) as api:
+                    latest = await api.fetch_latest_briefing()
+            except WorkerAPIError as exc:
+                await self._reply(chat_id, f"⚠️ 读取简报失败：{exc}")
+                return
+            content = (
+                latest.briefing.content_text
+                if latest.briefing is not None
+                else None
             )
+            if not content:
+                await self._reply(chat_id, "📭 暂无历史简报")
+                return
+        try:
+            await self._telegram.send_plain(content, chat_id=chat_id)
         except TelegramError as exc:
             await self._reply(chat_id, f"❌ 发送失败：{exc.reason}")
 

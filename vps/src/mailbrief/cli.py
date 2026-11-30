@@ -18,7 +18,9 @@ from pathlib import Path
 from .config import ConfigError, PACKAGE_ROOT, Settings, _env
 from .llm import LLMError
 from .pipeline import Pipeline
-from .push import JobResult, run_once
+from .pipeline_v2 import PipelineV2
+from .push import JobResult, build_sources, run_once
+from .storage import Storage
 from .rules_engine import RuleLoadError
 from .sources.outlook_auth import (
     CONSUMERS_AUTHORITY,
@@ -105,7 +107,12 @@ async def _run_dry(
     limit: int | None,
     briefing_id: str | None,
 ) -> int:
-    pipeline = Pipeline(settings)
+    sources = build_sources(settings)
+    pipeline = (
+        PipelineV2(settings, Storage(settings.db_path), sources)
+        if sources
+        else Pipeline(settings)
+    )
     try:
         stats = await pipeline.run(
             trigger_type=trigger,  # type: ignore[arg-type]

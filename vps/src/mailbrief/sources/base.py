@@ -49,6 +49,7 @@ class SourceFetchResult:
 
 class Source(Protocol):
     account: str
+    protocol: str
 
     async def fetch(
         self,

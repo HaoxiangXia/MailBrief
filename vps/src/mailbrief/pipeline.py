@@ -66,6 +66,7 @@ class BriefingDraft:
     noise_skipped_count: int
     failed_count: int
     items: list[DisplayItem] = field(default_factory=list)
+    source_errors: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -95,6 +96,7 @@ class RunStats:
     briefing_id: str | None = None
     delivery_error: str | None = None
     ack_error: str | None = None
+    source_errors: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -111,6 +113,7 @@ class RunStats:
             "briefing_id": self.briefing_id,
             "delivery_error": self.delivery_error,
             "ack_error": self.ack_error,
+            "source_errors": self.source_errors,
         }
 
 

@@ -37,6 +37,7 @@ IMPORTANT_HEADER = "🟡 重要通知"
 INFO_HEADER = "🔵 一般资讯"
 PRIVACY_HEADER = "🔒 隐私保护已跳过"
 FAILED_HEADER = "⚠️ 异常未解析提醒"
+SOURCE_ERROR_HEADER = "⚠️ 同步源异常"
 TRUNCATED_MARKER = "✂️ 原邮件过大已截断"
 
 _ESC = html.escape
@@ -247,9 +248,13 @@ def _sections(draft: "BriefingDraft") -> list[tuple[str, list["DisplayItem"]]]:
 
 
 def stats_line(draft: "BriefingDraft") -> str:
+    failed = (
+        f" · 失败 {draft.failed_count}" if draft.failed_count else ""
+    )
     return (
         f"📊 总数 {draft.total_count} · 总结 {draft.summarized_count} · "
         f"隐私跳过 {draft.privacy_skipped_count} · 噪音过滤 {draft.noise_skipped_count}"
+        f"{failed}"
     )
 
 
@@ -259,11 +264,22 @@ def _section_block(header: str, items: Iterable["DisplayItem"]) -> str:
     return "\n\n".join(rendered)
 
 
+def _source_errors_block(draft: "BriefingDraft") -> str:
+    if not draft.source_errors:
+        return ""
+    lines = [f"<b>{SOURCE_ERROR_HEADER}</b>"]
+    lines.extend(f"• {_esc(error)}" for error in draft.source_errors)
+    return "\n".join(lines)
+
+
 class BriefingRenderer:
     """Build the full HTML brief and its ordered Telegram chunks."""
 
     def render_html(self, draft: "BriefingDraft") -> str:
         blocks = [GLOBAL_HEADER]
+        source_errors = _source_errors_block(draft)
+        if source_errors:
+            blocks.append(source_errors)
         for header, items in _sections(draft):
             blocks.append(_section_block(header, items))
         blocks.append(stats_line(draft))
@@ -277,12 +293,22 @@ class BriefingRenderer:
             return [document]
 
         sections = _sections(draft)
+        source_errors = _source_errors_block(draft)
+        base = GLOBAL_HEADER
+        if source_errors:
+            base = f"{base}\n\n{source_errors}"
         chunks: list[str] = []
+        if not _fits(base, limit):
+            chunks.extend(split_html_text(base, limit))
+            base = ""
+        if not sections:
+            if base:
+                chunks.append(base)
         first_section = True
         for header, items in sections:
             head = (
-                f"{GLOBAL_HEADER}\n<b>{header}</b>"
-                if first_section
+                f"{base}\n<b>{header}</b>"
+                if first_section and base
                 else f"<b>{header}</b>"
             )
             first_section = False
@@ -319,6 +345,7 @@ __all__ = [
     "INFO_HEADER",
     "PRIVACY_HEADER",
     "FAILED_HEADER",
+    "SOURCE_ERROR_HEADER",
     "TRUNCATED_MARKER",
     "item_text",
     "split_html_text",

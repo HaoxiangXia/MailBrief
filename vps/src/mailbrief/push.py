@@ -16,9 +16,36 @@ from .config import ConfigError, Settings
 from .briefing import BriefingRenderer
 from .lock import ProcessLock, LockError
 from .pipeline import DeliveryReceipt, Pipeline, RunStats
+from .pipeline_v2 import PipelineV2
+from .sources.base import Source, SourceError
+from .sources.imap_client import ImapSource
+from .sources.outlook_auth import OutlookAuthRequired, OutlookTokenCache
+from .sources.outlook_graph import OutlookGraphSource
+from .storage import Storage
 from .telegram import TelegramClient, TelegramError
 
 logger = logging.getLogger(__name__)
+
+
+def build_sources(settings: Settings) -> list[Source]:
+    sources: list[Source] = []
+    if settings.outlook_client_id:
+        cache = OutlookTokenCache(
+            settings.outlook_client_id,
+            settings.outlook_token_path,
+            authority=settings.outlook_authority,
+        )
+
+        def token() -> str:
+            try:
+                return cache.access_token()
+            except OutlookAuthRequired as exc:
+                raise SourceError("outlook", "auth_expired") from exc
+
+        sources.append(OutlookGraphSource(token))
+    for account in settings.imap_accounts:
+        sources.append(ImapSource(account))
+    return sources
 
 
 @dataclass
@@ -57,7 +84,16 @@ async def run_once(
 
     try:
         renderer = BriefingRenderer()
-        async with Pipeline(settings) as pipeline, TelegramClient(settings) as telegram:
+        sources = build_sources(settings)
+        if sources:
+            pipeline_context = PipelineV2(
+                settings,
+                Storage(settings.db_path),
+                sources,
+            )
+        else:
+            pipeline_context = Pipeline(settings)
+        async with pipeline_context as pipeline, TelegramClient(settings) as telegram:
 
             async def delivery(draft) -> DeliveryReceipt:
                 chunks = renderer.render_chunks(draft)
@@ -81,7 +117,7 @@ async def run_once(
     finally:
         lock.release()
 
-    if stats.total == 0:
+    if stats.total == 0 and not stats.source_errors:
         return JobResult(status="ok", stats=stats)
     if stats.acked:
         return JobResult(status="ok", stats=stats)

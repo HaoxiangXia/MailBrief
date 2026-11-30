@@ -244,6 +244,7 @@ def _decode_body(raw: bytes, transfer_encoding: str | None, charset: str | None)
 
 class ImapSource:
     account: str
+    protocol = "imap_uid"
 
     def __init__(
         self,

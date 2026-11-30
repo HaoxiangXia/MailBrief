@@ -32,6 +32,7 @@ def _json(response: httpx.Response) -> dict[str, Any]:
 
 class OutlookGraphSource:
     account = "outlook"
+    protocol = "graph_delta"
 
     def __init__(
         self,
