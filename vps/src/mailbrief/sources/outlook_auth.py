@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import threading
 from pathlib import Path
 
 SCOPES = ("Mail.Read",)
@@ -29,6 +30,9 @@ class OutlookTokenCache:
         self.client_id = client_id
         self.path = Path(token_path)
         self.authority = authority
+        # The cache is mutated from worker threads (asyncio.to_thread) and must
+        # never be serialized while another thread is mutating it.
+        self._lock = threading.RLock()
         self._cache = msal.SerializableTokenCache()
         if self.path.exists():
             try:
@@ -42,6 +46,10 @@ class OutlookTokenCache:
         )
 
     def _save_if_changed(self) -> None:
+        with self._lock:
+            self._save_if_changed_locked()
+
+    def _save_if_changed_locked(self) -> None:
         if not self._cache.has_state_changed:
             return
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -63,13 +71,14 @@ class OutlookTokenCache:
                 pass
 
     def access_token(self) -> str:
-        accounts = self._app.get_accounts()
-        result = None
-        if accounts:
-            result = self._app.acquire_token_silent(
-                list(SCOPES), account=accounts[0]
-            )
-        self._save_if_changed()
+        with self._lock:
+            accounts = self._app.get_accounts()
+            result = None
+            if accounts:
+                result = self._app.acquire_token_silent(
+                    list(SCOPES), account=accounts[0]
+                )
+            self._save_if_changed_locked()
         if result and result.get("access_token"):
             return str(result["access_token"])
         raise OutlookAuthRequired(
@@ -83,8 +92,9 @@ class OutlookTokenCache:
                 flow.get("error_description") or "device code flow unavailable"
             )
         print(flow.get("message") or flow["user_code"], flush=True)
-        result = self._app.acquire_token_by_device_flow(flow)
-        self._save_if_changed()
+        with self._lock:
+            result = self._app.acquire_token_by_device_flow(flow)
+            self._save_if_changed_locked()
         if not result or not result.get("access_token"):
             error = (result or {}).get("error_description") or "authorization failed"
             raise OutlookAuthRequired(str(error))

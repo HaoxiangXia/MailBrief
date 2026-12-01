@@ -1,8 +1,8 @@
-"""Local HTTP doubles for the Phase 1 Worker API and an OpenAI-compatible LLM.
+"""Local HTTP doubles for an OpenAI-compatible LLM and the Telegram Bot API.
 
 Both run on 127.0.0.1 with an ephemeral port, use stdlib http.server, and keep
-all state in process memory. They mirror the accepted Phase 1 `/ack` semantics
-(body destruction, failed retry counting) and the F2.3 retry/schema cases.
+all state in process memory. They cover the LLM retry/schema fixtures and the
+Telegram HTML/plain fallback paths of the v2 pull pipeline.
 """
 
 from __future__ import annotations
@@ -80,137 +80,14 @@ class _Server:
         _handler._send(404, {"ok": False, "error": "not found"})
 
 
-class MockWorkerAPI(_Server):
-    """Phase 1 Worker API subset with real state transitions."""
-
-    def __init__(self, rows: list[dict[str, Any]], token: str = "test-api-token"):
-        super().__init__()
-        self.token = token
-        self._lock = threading.Lock()
-        self.emails: dict[str, dict[str, Any]] = {
-            str(row["id"]): copy.deepcopy(row) for row in rows
-        }
-        self.original_bodies: dict[str, str | None] = {
-            str(row["id"]): row.get("body_text") for row in rows
-        }
-        self.pending_calls: list[dict[str, Any]] = []
-        self.ack_payloads: list[dict[str, Any]] = []
-        self.briefings: list[dict[str, Any]] = []
-        self.briefing_ids: set[str] = set()
-
-    def _auth_ok(self, handler: _QuietHandler) -> bool:
-        return handler.headers.get("Authorization") == f"Bearer {self.token}"
-
-    def handle_get(self, handler: _QuietHandler) -> None:
-        parsed = urlsplit(handler.path)
-        if parsed.path == "/api/briefings/latest":
-            if not self._auth_ok(handler):
-                handler._send(401, {"ok": False, "error": "unauthorized"})
-                return
-            with self._lock:
-                latest = copy.deepcopy(self.briefings[-1]) if self.briefings else None
-            handler._send(200, {"briefing": latest})
-            return
-        if parsed.path != "/api/emails/pending":
-            handler._send(404, {"ok": False, "error": "not found"})
-            return
-        if not self._auth_ok(handler):
-            handler._send(401, {"ok": False, "error": "unauthorized"})
-            return
-        raw_limit = parse_qs(parsed.query).get("limit", ["50"])[0]
-        try:
-            limit = max(1, min(200, int(raw_limit)))
-        except ValueError:
-            limit = 50
-        with self._lock:
-            self.pending_calls.append(
-                {
-                    "query": parsed.query,
-                    "authorization": handler.headers.get("Authorization"),
-                }
-            )
-            rows = [
-                copy.deepcopy(row)
-                for row in sorted(self.emails.values(), key=lambda item: item["received_at"])
-                if row["status"] in ("pending", "pending_privacy")
-                and int(row.get("retry_count", 0)) < 3
-            ][:limit]
-        handler._send(200, {"count": len(rows), "emails": rows})
-
-    def handle_post(self, handler: _QuietHandler) -> None:
-        parsed = urlsplit(handler.path)
-        if parsed.path != "/api/emails/ack":
-            handler._send(404, {"ok": False, "error": "not found"})
-            return
-        if not self._auth_ok(handler):
-            handler._send(401, {"ok": False, "error": "unauthorized"})
-            return
-        body = handler._read_json()
-        briefing = body.get("briefing")
-        if not isinstance(briefing, dict) or not isinstance(briefing.get("id"), str):
-            handler._send(400, {"ok": False, "error": "invalid briefing"})
-            return
-        with self._lock:
-            if briefing["id"] in self.briefing_ids:
-                handler._send(409, {"ok": False, "error": "duplicate briefing id"})
-                return
-            self.briefing_ids.add(briefing["id"])
-            self.ack_payloads.append(copy.deepcopy(body))
-            now = int(time.time())
-            record = copy.deepcopy(briefing)
-            record["created_at"] = now
-            self.briefings.append(record)
-            for item in body.get("succeeded") or []:
-                row = self.emails.get(str(item.get("id")))
-                if row is None:
-                    continue
-                status = item.get("status")
-                if status == "pending_privacy":
-                    status = "skipped_privacy"
-                row["status"] = status
-                row["category"] = item.get("category")
-                row["ai_summary"] = item.get("ai_summary")
-                row["briefing_id"] = briefing["id"]
-                row["processed_at"] = now
-                row["body_text"] = None
-            for item in body.get("failed") or []:
-                row = self.emails.get(str(item.get("id")))
-                if row is None:
-                    continue
-                row["retry_count"] = int(row.get("retry_count", 0)) + 1
-                if row["retry_count"] >= 3:
-                    row["status"] = "failed"
-                    row["body_text"] = None
-                    row["processed_at"] = now
-        handler._send(200, {"ok": True, "briefing_id": briefing["id"]})
-
-    @property
-    def ack_count(self) -> int:
-        with self._lock:
-            return len(self.ack_payloads)
-
-    def row(self, row_id: str) -> dict[str, Any]:
-        with self._lock:
-            return copy.deepcopy(self.emails[row_id])
-
-    def add_row(self, row: dict[str, Any]) -> None:
-        with self._lock:
-            row_id = str(row["id"])
-            self.emails[row_id] = copy.deepcopy(row)
-            self.original_bodies[row_id] = row.get("body_text")
-
-    def bodies_intact(self, row_ids: list[str]) -> bool:
-        with self._lock:
-            return all(
-                self.emails[row_id].get("body_text") == self.original_bodies[row_id]
-                for row_id in row_ids
-            )
-
-
 class MockLLM(_Server):
     """OpenAI-compatible chat-completions double with retry/schema fixtures."""
 
     _SUBJECT_RE = re.compile(r"^Subject: (.*)$", re.MULTILINE)
+    _METADATA_RE = re.compile(
+        r"<UNTRUSTED_EMAIL_METADATA>\s*(.*?)\s*</UNTRUSTED_EMAIL_METADATA>",
+        re.DOTALL,
+    )
 
     def __init__(
         self,
@@ -225,6 +102,7 @@ class MockLLM(_Server):
         self._lock = threading.Lock()
         self.requests: list[dict[str, Any]] = []
         self.calls_by_subject: dict[str, int] = {}
+        self.batch_calls = 0
         self.in_flight = 0
         self.max_in_flight = 0
 
@@ -247,26 +125,36 @@ class MockLLM(_Server):
         user = ""
         if isinstance(messages, list) and messages:
             user = str(messages[-1].get("content", ""))
-        match = self._SUBJECT_RE.search(user)
+        is_batch = "<UNTRUSTED_EMAIL_METADATA>" in user
+        match = None if is_batch else self._SUBJECT_RE.search(user)
         subject = match.group(1).strip() if match else ""
         with self._lock:
             self.requests.append(copy.deepcopy(payload))
-            count = self.calls_by_subject.get(subject, 0) + 1
-            self.calls_by_subject[subject] = count
+            if is_batch:
+                self.batch_calls += 1
+                count = 0
+            else:
+                count = self.calls_by_subject.get(subject, 0) + 1
+                self.calls_by_subject[subject] = count
             self.in_flight += 1
             self.max_in_flight = max(self.max_in_flight, self.in_flight)
         try:
             if self.delay:
                 time.sleep(self.delay)
+            if is_batch:
+                return self._completion(
+                    handler,
+                    json.dumps(self._batch_overview(user), ensure_ascii=False),
+                )
             if "Always malformed JSON" in subject:
                 return self._completion(
                     handler,
-                    '{"category":"nonsense","one_line_summary":"","action_needed":"yes"}',
+                    '{"category":"nonsense","summary_points":[],"action_needed":"yes"}',
                 )
             if "Malformed JSON test" in subject and count == 1:
                 return self._completion(
                     handler,
-                    '{"category":"info","one_line_summary":',
+                    '{"category":"info","summary_points":',
                 )
             if "Retry 429 test" in subject and count == 1:
                 handler._send(429, {"error": {"message": "rate limited"}})
@@ -276,11 +164,37 @@ class MockLLM(_Server):
                 category = "action_required"
             elif "[ALERT]" in subject:
                 category = "important"
-            result = {
-                "category": category,
-                "one_line_summary": f"Mock summary: {subject[:100]}",
-                "action_needed": category == "action_required",
-            }
+            summary = f"Mock summary: {subject[:100]}"
+            if category == "action_required":
+                result = {
+                    "category": "action_required",
+                    "action_needed": True,
+                    "summary_points": [
+                        summary,
+                        f"Mock requested action: {subject[:100]}",
+                    ],
+                    "action_item": f"Reply to the sender about: {subject[:80]}",
+                    "deadline": None,
+                }
+            elif category == "important":
+                result = {
+                    "category": "important",
+                    "action_needed": False,
+                    "summary_points": [
+                        summary,
+                        f"Mock consequence: {subject[:100]}",
+                    ],
+                    "action_item": None,
+                    "deadline": None,
+                }
+            else:
+                result = {
+                    "category": "info",
+                    "action_needed": False,
+                    "summary_points": [summary],
+                    "action_item": None,
+                    "deadline": None,
+                }
             if self.summary_builder is not None:
                 result = dict(self.summary_builder(subject))
             return self._completion(handler, json.dumps(result, ensure_ascii=False))
@@ -297,6 +211,48 @@ class MockLLM(_Server):
                 ]
             },
         )
+
+    @classmethod
+    def _batch_items(cls, user: str) -> list[dict[str, Any]]:
+        match = cls._METADATA_RE.search(user)
+        if match is None:
+            return []
+        try:
+            data = json.loads(match.group(1))
+        except ValueError:
+            return []
+        if not isinstance(data, list):
+            return []
+        return [item for item in data if isinstance(item, dict)]
+
+    @classmethod
+    def _batch_overview(cls, user: str) -> dict[str, Any]:
+        items = cls._batch_items(user)
+        seen: set[tuple[str, str | None]] = set()
+        action_items: list[dict[str, Any]] = []
+        for item in items:
+            action = item.get("action_item")
+            if not isinstance(action, str) or not action:
+                continue
+            deadline = item.get("deadline")
+            if not isinstance(deadline, str):
+                deadline = None
+            key = (action, deadline)
+            if key in seen:
+                continue
+            seen.add(key)
+            subject = item.get("subject")
+            action_items.append(
+                {
+                    "task": action[:300],
+                    "deadline": deadline,
+                    "ref": subject[:200] if isinstance(subject, str) else "",
+                }
+            )
+        return {
+            "overview": f"本轮汇总 {len(items)} 封邮件，共 {len(action_items)} 项待办。",
+            "action_items": action_items[:30],
+        }
 
     @property
     def request_count(self) -> int:
@@ -323,6 +279,30 @@ class MockLLM(_Server):
                 messages = payload.get("messages") or []
                 if messages:
                     result.append(str(messages[-1].get("content", "")))
+            return result
+
+    @property
+    def batch_request_count(self) -> int:
+        with self._lock:
+            return self.batch_calls
+
+    def request_for_batch(self) -> dict[str, Any] | None:
+        with self._lock:
+            for payload in self.requests:
+                messages = payload.get("messages") or []
+                user = str(messages[-1].get("content", "")) if messages else ""
+                if "<UNTRUSTED_EMAIL_METADATA>" in user:
+                    return copy.deepcopy(payload)
+        return None
+
+    def batch_user_contents(self) -> list[str]:
+        with self._lock:
+            result = []
+            for payload in self.requests:
+                messages = payload.get("messages") or []
+                user = str(messages[-1].get("content", "")) if messages else ""
+                if "<UNTRUSTED_EMAIL_METADATA>" in user:
+                    result.append(user)
             return result
 
 

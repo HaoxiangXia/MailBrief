@@ -1,7 +1,7 @@
 # MailBrief single rule center (PRD §3.2 F2.2).
 #
 # This file is hot-reloadable: the VPS checks its mtime/size on every pipeline
-# run, so edits take effect without redeploying the Worker or restarting cron.
+# run, so edits take effect without redeploying the service or restarting cron.
 # All patterns are case-insensitive Python regular expressions unless noted.
 # Keywords are literal substrings, matched case-insensitively.
 #
@@ -40,7 +40,28 @@ privacy:
     - '(?i)@(?:bank|banking|paypal|alipay|stripe|icbc|cmb|ccb|boc)\b'
   domain_patterns:
     - '(?i)(^|\.)(bank|banking|paypal|alipay|stripe)\.'
+  # Account-takeover terms require word boundaries: bare "otp" would match
+  # "photos"/"hotpot", and bare "code" is forbidden by PRD §3.2 F2.2.4.
+  subject_patterns:
+    - '(?i)\botp\b'
+  body_patterns:
+    - '(?i)\botp\b'
   subject_keywords:
+    # Account takeover: verification codes and credential resets.
+    - 'verification code'
+    - 'security code'
+    - 'passcode'
+    - 'one-time'
+    - 'reset password'
+    - 'magic link'
+    - 'login link'
+    - '验证码'
+    - '动态码'
+    - '校验码'
+    - '安全码'
+    - '重置密码'
+    - '登录链接'
+    # Financial / sensitive.
     - '账单'
     - '信用卡'
     - '还款'
@@ -55,6 +76,21 @@ privacy:
     - 'salary'
     - 'tax return'
   body_keywords:
+    # Account takeover: codes often live only in the body.
+    - 'verification code'
+    - 'security code'
+    - 'passcode'
+    - 'one-time'
+    - 'reset password'
+    - 'magic link'
+    - 'login link'
+    - '验证码'
+    - '动态码'
+    - '校验码'
+    - '安全码'
+    - '重置密码'
+    - '登录链接'
+    # Financial / sensitive.
     - '信用卡'
     - '银行卡'
     - '账户余额'

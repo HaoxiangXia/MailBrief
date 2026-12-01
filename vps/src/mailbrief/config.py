@@ -1,8 +1,14 @@
 """Runtime settings, loaded from the environment only.
 
 Secrets are never defaulted, printed, or persisted. `repr()` hides both the
-Worker token and the LLM key so an accidental log of a Settings object cannot
-leak them.
+LLM key and the IMAP passwords so an accidental log of a Settings object
+cannot leak them.
+
+The v2 deployment has no Worker: at least one mailbox source (Outlook Graph or
+a Gmail/QQ IMAP account) must be configured, and LLM credentials are required.
+When `MAILBRIEF_STATE_DIR` is set, the data directory, database, Outlook token
+cache and process lock all default beneath it so the systemd sandbox only has
+to expose one writable directory.
 """
 
 from __future__ import annotations
@@ -10,6 +16,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[2]  # vps/
 DEFAULT_RULES_PATH = PACKAGE_ROOT / "rules.yaml"
@@ -102,28 +109,29 @@ class ImapAccountConfig:
 
 @dataclass(frozen=True)
 class Settings:
-    api_base_url: str
-    api_token: str = field(repr=False)
     llm_base_url: str
     llm_api_key: str = field(repr=False)
     llm_model: str
     llm_model_fallback: str = ""
-    # v2 local state and sources.
+    # Local state. `from_env()` collapses these beneath MAILBRIEF_STATE_DIR.
     data_dir: Path = PACKAGE_ROOT / "data"
     db_path: Path = PACKAGE_ROOT / "data" / "mailbrief.db"
+    # Pull sources.
     outlook_client_id: str = ""
     outlook_authority: str = "https://login.microsoftonline.com/consumers"
     outlook_token_path: Path = PACKAGE_ROOT / "data" / "outlook_token.json"
     imap_accounts: tuple[ImapAccountConfig, ...] = ()
     rules_path: Path = DEFAULT_RULES_PATH
-    imap_cursor_path: Path = Path("imap_cursor.json")
-    pending_limit: int = 50
+    # Hard cap on new emails processed per run (protects a 1GB VPS from an
+    # unbounded backlog). Sources cut by this cap keep their old cursor.
+    # 100 covers a 4-12h window between the four daily cron runs.
+    max_emails_per_run: int = 100
+    # LLM budget.
     llm_concurrency: int = 5
     llm_max_attempts: int = 3
     llm_backoff_base: float = 0.5
     llm_timeout: float = 60.0
-    api_timeout: float = 30.0
-    # Phase 3: Telegram push, manual trigger, process lock.
+    # Telegram push, manual trigger, process lock.
     telegram_bot_token: str = field(default="", repr=False)
     telegram_chat_id: str = ""
     telegram_api_base: str = "https://api.telegram.org"
@@ -133,57 +141,59 @@ class Settings:
     trigger_token: str = field(default="", repr=False)
     trigger_host: str = "127.0.0.1"
     trigger_port: int = 0
-    ack_id_retries: int = 2
+    # Source-error/alarm repeats are suppressed for this long unless the
+    # fingerprint changes. 0 (default) alerts on every run immediately.
+    alert_cooldown_seconds: int = 0
+    # IANA zone used for every `HH:MM` shown to the user and fed to Stage 2.
+    display_timezone: str = "Asia/Shanghai"
 
     def telegram_configured(self) -> bool:
         return bool(self.telegram_bot_token and self.telegram_chat_id)
 
     @classmethod
     def from_env(cls) -> "Settings":
-        api_base = _env("MAILBRIEF_API_BASE_URL")
-        api_token = _env("API_TOKEN")
         llm_base = _env("OPENAI_BASE_URL", "https://api.openai.com/v1")
         llm_key = _env("OPENAI_API_KEY") or _env("LLM_API_KEY")
         llm_model = _env("OPENAI_MODEL") or _env("LLM_MODEL")
         llm_model_fallback = (
             _env("OPENAI_MODEL_FALLBACK") or _env("LLM_MODEL_FALLBACK") or ""
         )
-        if not api_base:
-            raise ConfigError("MAILBRIEF_API_BASE_URL is not set")
-        if not api_token:
-            raise ConfigError("API_TOKEN is not set")
         if not llm_key:
             raise ConfigError("OPENAI_API_KEY is not set")
         if not llm_model:
             raise ConfigError("OPENAI_MODEL is not set")
 
-        rules = _env("MAILBRIEF_RULES_PATH")
-        state_dir = _env("MAILBRIEF_STATE_DIR")
-        cursor = _env("IMAP_CURSOR_PATH")
-        cursor_path = (
-            Path(cursor)
-            if cursor
-            else Path(state_dir or ".") / "imap_cursor.json"
+        state_raw = _env("MAILBRIEF_STATE_DIR")
+        state_dir = Path(state_raw) if state_raw else None
+        data_raw = _env("MAILBRIEF_DATA_DIR")
+        data_dir = Path(data_raw) if data_raw else (state_dir or PACKAGE_ROOT / "data")
+        db_raw = _env("MAILBRIEF_DB_PATH")
+        db_path = Path(db_raw) if db_raw else data_dir / "mailbrief.db"
+        token_raw = _env("OUTLOOK_TOKEN_PATH")
+        outlook_token_path = (
+            Path(token_raw) if token_raw else data_dir / "outlook_token.json"
         )
+        lock_raw = _env("MAILBRIEF_LOCK_PATH")
+        if lock_raw:
+            lock_path = Path(lock_raw)
+        elif state_dir is not None:
+            lock_path = state_dir / "mailbrief.lock"
+        else:
+            lock_path = Path("/tmp/mailbrief.lock")
 
-        data_dir = Path(
-            _env("MAILBRIEF_DATA_DIR", str(PACKAGE_ROOT / "data"))
-            or PACKAGE_ROOT / "data"
-        )
-        db_path = Path(
-            _env("MAILBRIEF_DB_PATH", str(data_dir / "mailbrief.db"))
-            or data_dir / "mailbrief.db"
-        )
-        outlook_token_path = Path(
-            _env("OUTLOOK_TOKEN_PATH", str(data_dir / "outlook_token.json"))
-            or data_dir / "outlook_token.json"
-        )
+        rules = _env("MAILBRIEF_RULES_PATH")
         outlook_client_id = _env("OUTLOOK_CLIENT_ID", "") or ""
         outlook_authority = _env(
             "OUTLOOK_AUTHORITY", "https://login.microsoftonline.com/consumers"
         ) or "https://login.microsoftonline.com/consumers"
+        imap_accounts = _load_imap_accounts()
+        if not outlook_client_id and not imap_accounts:
+            raise ConfigError(
+                "no email source configured: set OUTLOOK_CLIENT_ID or "
+                "GMAIL_IMAP_USER/GMAIL_IMAP_PASSWORD or "
+                "QQ_IMAP_USER/QQ_IMAP_PASSWORD"
+            )
 
-        lock = _env("MAILBRIEF_LOCK_PATH")
         trigger_port = _nonnegative_int("MAILBRIEF_TRIGGER_PORT", 0)
         trigger_token = _env("MAILBRIEF_TRIGGER_TOKEN", "")
         trigger_host = _env("MAILBRIEF_TRIGGER_HOST", "127.0.0.1")
@@ -192,9 +202,18 @@ class Settings:
                 "MAILBRIEF_TRIGGER_PORT requires MAILBRIEF_TRIGGER_TOKEN"
             )
 
+        display_timezone = (
+            _env("MAILBRIEF_DISPLAY_TIMEZONE", "Asia/Shanghai")
+            or "Asia/Shanghai"
+        )
+        try:
+            ZoneInfo(display_timezone)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ConfigError(
+                "MAILBRIEF_DISPLAY_TIMEZONE must be a valid IANA timezone"
+            ) from exc
+
         return cls(
-            api_base_url=api_base.rstrip("/"),
-            api_token=api_token,
             llm_base_url=llm_base.rstrip("/"),
             llm_api_key=llm_key,
             llm_model=llm_model,
@@ -204,15 +223,13 @@ class Settings:
             outlook_client_id=outlook_client_id,
             outlook_authority=outlook_authority,
             outlook_token_path=outlook_token_path,
-            imap_accounts=_load_imap_accounts(),
+            imap_accounts=imap_accounts,
             rules_path=Path(rules) if rules else DEFAULT_RULES_PATH,
-            imap_cursor_path=cursor_path,
-            pending_limit=_positive_int("MAILBRIEF_PENDING_LIMIT", 50),
+            max_emails_per_run=_positive_int("MAILBRIEF_MAX_EMAILS_PER_RUN", 100),
             llm_concurrency=_positive_int("MAILBRIEF_LLM_CONCURRENCY", 5),
             llm_max_attempts=_positive_int("MAILBRIEF_LLM_MAX_ATTEMPTS", 3),
             llm_backoff_base=_positive_float("MAILBRIEF_LLM_BACKOFF_BASE", 0.5),
             llm_timeout=_positive_float("MAILBRIEF_LLM_TIMEOUT", 60.0),
-            api_timeout=_positive_float("MAILBRIEF_API_TIMEOUT", 30.0),
             telegram_bot_token=_env("TELEGRAM_BOT_TOKEN", "") or "",
             telegram_chat_id=_env("TELEGRAM_CHAT_ID", "") or "",
             telegram_api_base=_env(
@@ -220,9 +237,12 @@ class Settings:
             ).rstrip("/"),
             telegram_timeout=_positive_float("MAILBRIEF_TELEGRAM_TIMEOUT", 35.0),
             telegram_poll_timeout=_positive_int("TELEGRAM_POLL_TIMEOUT", 25),
-            lock_path=Path(lock) if lock else Path("/tmp/mailbrief.lock"),
+            lock_path=lock_path,
             trigger_token=trigger_token,
             trigger_host=trigger_host,
             trigger_port=trigger_port,
-            ack_id_retries=_nonnegative_int("MAILBRIEF_ACK_ID_RETRIES", 2),
+            alert_cooldown_seconds=_nonnegative_int(
+                "MAILBRIEF_ALERT_COOLDOWN_SECONDS", 0
+            ),
+            display_timezone=display_timezone,
         )

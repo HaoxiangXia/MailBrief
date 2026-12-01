@@ -1,6 +1,6 @@
 """RFC 2047 header decoding with a rescue fallback (PRD §3.2 F2.2.1).
 
-Worker-side MIME rescue can preserve raw, un-decoded headers. `decode_header`
+Malformed messages can surface raw, un-decoded header values. `decode_header`
 handles normal encoded words; this module additionally repairs raw
 Base64/Quoted-Printable values and joins adjacent encoded words without
 inserting a space between them.

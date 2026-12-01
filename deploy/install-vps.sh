@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 #
-# MailBrief Phase 3 VPS installer.
+# MailBrief v3 VPS installer.
 #
-# Syncs the uv lockfile into vps/.venv, creates a private state directory for
-# imap_cursor.json/logs/lock, and optionally installs the cron block from
-# deploy/mailbrief.cron and the Telegram bot unit from
-# deploy/mailbrief-bot.service. It never reads, writes or prints a mail body and
-# does not create or copy credentials: deploy/.env is consumed at run time by
-# scripts/load_env.sh and by systemd's EnvironmentFile.
+# Syncs the uv lockfile into vps/.venv, creates one private state directory that
+# holds mailbrief.db, outlook_token.json and mailbrief.lock, and optionally
+# installs the cron block from deploy/mailbrief.cron and the Telegram bot unit
+# from deploy/mailbrief-bot.service. It never reads, writes or prints a mail
+# body and does not create or copy credentials: deploy/.env is consumed at run
+# time by scripts/load_env.sh and by systemd's EnvironmentFile.
 #
 # Usage:
 #   bash deploy/install-vps.sh [--dry-run] [--install-cron] [--install-bot] [--help]
@@ -16,7 +16,6 @@ set -Eeuo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 VPS_DIR="$ROOT/vps"
-STATE_DIR="${MAILBRIEF_STATE_DIR:-$HOME/.local/state/mailbrief}"
 CRON_TEMPLATE="$ROOT/deploy/mailbrief.cron"
 BOT_TEMPLATE="$ROOT/deploy/mailbrief-bot.service"
 BOT_TARGET="/etc/systemd/system/mailbrief-bot.service"
@@ -26,7 +25,7 @@ INSTALL_CRON=0
 INSTALL_BOT=0
 
 usage() {
-    sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '3,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 for arg in "$@"; do
@@ -47,7 +46,52 @@ die() {
     exit 1
 }
 
-printf 'install-vps: root=%s state=%s\n' "$ROOT" "$STATE_DIR"
+# Resolve the account that will run the bot/cron before any path or sync work.
+# Under sudo this is the invoking login user, not root; the state directory is
+# therefore derived from that user's home rather than sudo's $HOME.
+TARGET_USER="${SUDO_USER:-$(id -un)}"
+if ! TARGET_GROUP="$(id -gn "$TARGET_USER" 2>/dev/null)"; then
+    die "cannot resolve primary group for $TARGET_USER"
+fi
+TARGET_HOME="$(getent passwd "$TARGET_USER" 2>/dev/null | cut -d: -f6)" || TARGET_HOME=""
+[[ -n "$TARGET_HOME" ]] || die "cannot resolve home directory for $TARGET_USER"
+
+if [[ -n "${MAILBRIEF_STATE_DIR:-}" ]]; then
+    STATE_DIR="$MAILBRIEF_STATE_DIR"
+    [[ "$STATE_DIR" == /* ]] || die "MAILBRIEF_STATE_DIR must be an absolute path: $STATE_DIR"
+else
+    STATE_DIR="$TARGET_HOME/.local/state/mailbrief"
+fi
+while [[ "$STATE_DIR" == */ && "$STATE_DIR" != "/" ]]; do
+    STATE_DIR="${STATE_DIR%/}"
+done
+[[ "$STATE_DIR" != "/" ]] || die "MAILBRIEF_STATE_DIR must not be /"
+[[ "$STATE_DIR" != "$TARGET_HOME" ]] || die "MAILBRIEF_STATE_DIR must not be the target home directory: $TARGET_HOME"
+
+printf 'install-vps: root=%s state=%s owner=%s:%s\n' \
+    "$ROOT" "$STATE_DIR" "$TARGET_USER" "$TARGET_GROUP"
+
+if (( DRY_RUN == 0 )); then
+    if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
+        install -d -m 700 -o "$TARGET_USER" -g "$TARGET_GROUP" -- "$STATE_DIR"
+        chown -R "$TARGET_USER:$TARGET_GROUP" -- "$STATE_DIR"
+    else
+        mkdir -p -- "$STATE_DIR"
+        chmod 700 -- "$STATE_DIR"
+    fi
+    printf 'install-vps: state directory ready (mode 700, owner %s:%s): %s\n' \
+        "$TARGET_USER" "$TARGET_GROUP" "$STATE_DIR"
+    printf 'install-vps: state files: mailbrief.db, outlook_token.json, mailbrief.lock\n'
+else
+    if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
+        printf 'install-vps: dry-run: would install -d -m 700 -o %s -g %s %s and chown -R it\n' \
+            "$TARGET_USER" "$TARGET_GROUP" "$STATE_DIR"
+    else
+        printf 'install-vps: dry-run: would create mode-700 state directory %s (owner %s:%s)\n' \
+            "$STATE_DIR" "$TARGET_USER" "$TARGET_GROUP"
+    fi
+    printf 'install-vps: dry-run: state files would be mailbrief.db, outlook_token.json, mailbrief.lock\n'
+fi
 
 if (( DRY_RUN == 0 )); then
     command -v uv >/dev/null 2>&1 || die "uv not found on PATH"
@@ -56,20 +100,18 @@ if (( DRY_RUN == 0 )); then
     ( cd "$VPS_DIR" && uv sync --frozen )
     printf 'install-vps: import check\n'
     ( cd "$VPS_DIR" && uv run --frozen python -c 'import mailbrief; print(mailbrief.__version__)' )
+    if [[ ${EUID:-$(id -u)} -eq 0 && -d "$VPS_DIR/.venv" ]]; then
+        # A root-run uv sync creates a root-owned venv; hand it to the account
+        # that runs the bot so the unit can execute the interpreter.
+        chown -R "$TARGET_USER:$TARGET_GROUP" -- "$VPS_DIR/.venv"
+        chmod -R u+rwX -- "$VPS_DIR/.venv"
+        printf 'install-vps: vps/.venv owner=%s:%s (bot can execute it)\n' \
+            "$TARGET_USER" "$TARGET_GROUP"
+    fi
 else
     printf 'install-vps: dry-run: would run (cd vps && uv sync --frozen)\n'
     printf 'install-vps: dry-run: would verify (cd vps && uv run --frozen python -c "import mailbrief")\n'
 fi
-
-if (( DRY_RUN == 0 )); then
-    mkdir -p -- "$STATE_DIR"
-    chmod 700 -- "$STATE_DIR"
-    printf 'install-vps: state directory ready (mode 700): %s\n' "$STATE_DIR"
-else
-    printf 'install-vps: dry-run: would create mode-700 state directory %s\n' "$STATE_DIR"
-fi
-
-TARGET_USER="${SUDO_USER:-$(id -un)}"
 
 if (( INSTALL_CRON == 0 )); then
     printf 'install-vps: cron not installed; merge %s manually or rerun with --install-cron\n' "$CRON_TEMPLATE"
@@ -116,4 +158,3 @@ else
         printf 'install-vps: installed and started mailbrief-bot.service (User=%s)\n' "$TARGET_USER"
     fi
 fi
-

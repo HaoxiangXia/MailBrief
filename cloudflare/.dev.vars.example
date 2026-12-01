@@ -1,3 +1,0 @@
-# Local-only dev secrets for `wrangler dev`. Copy to `.dev.vars`; never commit the copy.
-# Any local value works; keep it different from the production API_TOKEN.
-API_TOKEN=dev-token

@@ -1,4 +1,4 @@
-"""Phase 3 bot handlers, HTTP trigger, flock and memory measurements."""
+"""Bot handlers, HTTP trigger, flock and memory measurements on v2 sources."""
 
 from __future__ import annotations
 
@@ -10,59 +10,110 @@ import socket
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
+import pytest
 
+import mailbrief.bot as bot_module
+from mailbrief import push
 from mailbrief.bot import Bot, HttpTrigger
+from mailbrief.briefing import CHUNK_LIMIT, _fits
 from mailbrief.config import Settings
+from mailbrief.sources.base import EmailItem, SourceError, SourceFetchResult
+from mailbrief.storage import BriefingRecord, Storage
 from mailbrief.telegram import TelegramClient
 
-from tests.helpers import FIXTURES_DIR, load_fixture_rows
-from tests.support.mock_servers import MockLLM, MockTelegramAPI, MockWorkerAPI
+from tests.helpers import FIXTURES_DIR
+from tests.support.mock_servers import MockLLM, MockTelegramAPI
 
 VPS_ROOT = FIXTURES_DIR.parents[1]
+BOT_TOKEN = "test-bot-token"
 
 
-def _settings(worker, llm, telegram, lock_path: Path, **overrides) -> Settings:
+class FakeSource:
+    def __init__(
+        self,
+        account: str = "gmail",
+        *,
+        items: list[EmailItem] | None = None,
+        next_cursor: str = "cursor-1",
+        error: str | None = None,
+    ):
+        self.account = account
+        self.protocol = "imap_uid" if account != "outlook" else "graph_delta"
+        self.items = list(items or [])
+        self.next_cursor = next_cursor
+        self.error = error
+        self.max_items_calls: list[int | None] = []
+
+    def add(self, item: EmailItem) -> None:
+        self.items.append(item)
+
+    async def fetch(
+        self,
+        cursor,
+        *,
+        uidvalidity=None,
+        last_sync_at=None,
+        max_items=None,
+        known_message_id=None,
+    ):
+        self.max_items_calls.append(max_items)
+        if self.error:
+            raise SourceError(self.account, self.error)
+        return SourceFetchResult(
+            account=self.account,
+            items=tuple(self.items),
+            next_cursor=self.next_cursor,
+            uidvalidity="9" if self.protocol == "imap_uid" else None,
+            last_sync_at=123,
+        )
+
+
+def _item(
+    message_id: str,
+    subject: str,
+    received: int,
+    *,
+    account: str = "gmail",
+    body: str | None = None,
+) -> EmailItem:
+    return EmailItem(
+        account=account,
+        message_id=message_id,
+        from_addr="bot@example.com",
+        from_name="Bot Sender",
+        to_addrs=("gmail@mailbrief.example",),
+        subject=subject,
+        received_at=received,
+        body_text=body or f"body for {message_id}",
+        body_format="text",
+    )
+
+
+def _settings(
+    settings: Settings,
+    llm: MockLLM,
+    telegram: MockTelegramAPI,
+    lock_path: Path,
+    **overrides,
+) -> Settings:
     values = dict(
-        api_base_url=worker.base_url,
-        api_token="test-api-token",
         llm_base_url=f"{llm.base_url}/v1",
         llm_api_key="test-llm-key",
         llm_model="mock-model",
-        rules_path=VPS_ROOT / "rules.yaml",
         llm_backoff_base=0.001,
         llm_max_attempts=3,
-        telegram_bot_token="test-bot-token",
+        telegram_bot_token=BOT_TOKEN,
         telegram_chat_id="42",
         telegram_api_base=telegram.base_url,
         lock_path=lock_path,
         db_path=lock_path.parent / "mailbrief.db",
-        ack_id_retries=2,
     )
     values.update(overrides)
-    return Settings(**values)
-
-
-def _row(row_id: str, subject: str, received: int) -> dict:
-    return {
-        "id": row_id,
-        "message_id": f"<{row_id}@example>",
-        "source_account": "gmail",
-        "from_addr": "bot@example.com",
-        "from_name": "Bot Sender",
-        "to_addr": "gmail@mailbrief.example",
-        "subject": subject,
-        "body_text": f"body for {row_id}",
-        "body_format": "text",
-        "is_truncated": 0,
-        "has_attachments": 0,
-        "attachment_names": None,
-        "received_at": received,
-        "status": "pending",
-        "retry_count": 0,
-    }
+    return replace(settings, **values)
 
 
 def _update(update_id: int, text: str, chat_id: int | str = 42) -> dict:
@@ -76,84 +127,186 @@ def _update(update_id: int, text: str, chat_id: int | str = 42) -> dict:
     }
 
 
-def test_mail_and_last_handlers(tmp_path: Path) -> None:
-    worker = MockWorkerAPI([_row("bot-a", "Bot mail", 1_764_376_300)])
+def test_mail_and_last_handlers(tmp_path: Path, settings) -> None:
+    source = FakeSource(items=[_item("<bot-a@example>", "Bot mail", 1_764_376_300)])
     llm = MockLLM(delay=0.0)
-    telegram = MockTelegramAPI()
-    settings = _settings(worker, llm, telegram, tmp_path / "lock")
+    telegram = MockTelegramAPI(token=BOT_TOKEN)
+    configured = _settings(settings, llm, telegram, tmp_path / "lock")
 
     async def scenario():
         async with httpx.AsyncClient(timeout=20) as http:
-            bot = Bot(settings, telegram=TelegramClient(settings, client=http))
+            bot = Bot(
+                configured, telegram=TelegramClient(configured, client=http)
+            )
             await bot.handle_update(_update(1, "/mail"))
             await bot.handle_update(_update(2, "/last"))
             await bot.handle_update(_update(3, "/mail", chat_id=999))
 
     try:
-        asyncio.run(scenario())
-        assert worker.ack_count == 1
-        assert worker.briefing_ids
-        assert telegram.call_count >= 3  # brief chunk(s) + /mail reply + /last
-        reply = telegram.texts[-2]
-        assert reply.startswith("✅ 简报已推送")
-        last = telegram.texts[-1]
-        assert "MailBrief" in last
-        assert "<b>" not in last
-        assert worker.pending_calls
+        monkeypatch_source = [source]
+        original = push.build_sources
+        push.build_sources = lambda _settings: monkeypatch_source
+        try:
+            asyncio.run(scenario())
+        finally:
+            push.build_sources = original
+        texts = telegram.texts
+        assert any("✅ 简报已推送" in text for text in texts)
+        assert any("MailBrief" in text for text in texts)
+        assert any("<b>" in text for text in texts)
+        with Storage(configured.db_path) as storage:
+            assert storage.latest_briefing() is not None
     finally:
-        worker.close()
         llm.close()
         telegram.close()
 
 
-def test_unauthorized_chat_ignored_and_last_without_briefing(tmp_path: Path) -> None:
-    worker = MockWorkerAPI([])
+def test_unauthorized_chat_ignored_and_last_without_briefing(
+    tmp_path: Path, settings
+) -> None:
+    source = FakeSource(items=[])
     llm = MockLLM(delay=0.0)
-    telegram = MockTelegramAPI()
-    settings = _settings(worker, llm, telegram, tmp_path / "lock")
+    telegram = MockTelegramAPI(token=BOT_TOKEN)
+    configured = _settings(settings, llm, telegram, tmp_path / "lock")
 
     async def scenario():
         async with httpx.AsyncClient(timeout=20) as http:
-            bot = Bot(settings, telegram=TelegramClient(settings, client=http))
+            bot = Bot(
+                configured, telegram=TelegramClient(configured, client=http)
+            )
             assert await bot.handle_update(_update(1, "/mail", chat_id=999)) is False
             assert await bot.handle_update(_update(2, "/last", chat_id=42)) is True
 
     try:
-        asyncio.run(scenario())
-        assert worker.ack_count == 0
+        original = push.build_sources
+        push.build_sources = lambda _settings: [source]
+        try:
+            asyncio.run(scenario())
+        finally:
+            push.build_sources = original
         assert telegram.texts[-1] == "📭 暂无历史简报"
     finally:
-        worker.close()
         llm.close()
         telegram.close()
 
 
-def test_two_mail_same_minute_distinct_ids_no_pk_conflict(tmp_path: Path) -> None:
-    worker = MockWorkerAPI([_row("same-1", "Same minute one", 1_764_376_400)])
+def test_two_mail_same_minute_distinct_ids_no_pk_conflict(
+    tmp_path: Path, settings
+) -> None:
+    source = FakeSource(items=[_item("<same-1@example>", "Same minute one", 1_764_376_400)])
     llm = MockLLM(delay=0.0)
-    telegram = MockTelegramAPI()
-    settings = _settings(worker, llm, telegram, tmp_path / "lock")
+    telegram = MockTelegramAPI(token=BOT_TOKEN)
+    configured = _settings(settings, llm, telegram, tmp_path / "lock")
 
     async def scenario():
         async with httpx.AsyncClient(timeout=20) as http:
-            bot = Bot(settings, telegram=TelegramClient(settings, client=http))
+            bot = Bot(
+                configured, telegram=TelegramClient(configured, client=http)
+            )
             await bot.handle_update(_update(1, "/mail"))
-            worker.add_row(_row("same-2", "Same minute two", 1_764_376_401))
+            source.add(_item("<same-2@example>", "Same minute two", 1_764_376_401))
             await bot.handle_update(_update(2, "/mail"))
 
     try:
-        asyncio.run(scenario())
-        assert worker.ack_count == 2
-        assert len(worker.briefing_ids) == 2
-        assert worker.briefings
-        ids = [item["id"] for item in worker.briefings]
+        original = push.build_sources
+        push.build_sources = lambda _settings: [source]
+        try:
+            asyncio.run(scenario())
+        finally:
+            push.build_sources = original
+        with Storage(configured.db_path) as storage:
+            ids = [
+                row["id"]
+                for row in storage.connection.execute(
+                    "SELECT id FROM briefings ORDER BY rowid"
+                )
+            ]
+        assert len(ids) == 2
         assert len(set(ids)) == 2
         for briefing_id in ids:
             assert re.fullmatch(r"\d{8}_\d{6}_[0-9a-f]{4}", briefing_id)
     finally:
-        worker.close()
         llm.close()
         telegram.close()
+
+
+class RecordingTelegram:
+    def __init__(self):
+        self.chunks: list[str] = []
+        self.plain: list[str] = []
+
+    async def send_chunks(self, chunks, chat_id=None):
+        self.chunks = list(chunks)
+
+    async def send_plain(self, text, chat_id=None):
+        self.plain.append(text)
+
+
+def test_bot_last_splits_long_html_balanced(settings, tmp_path: Path) -> None:
+    db = tmp_path / "mailbrief.db"
+    content = "<b>" + ("x" * 4000) + "</b>"
+    with Storage(db) as storage:
+        storage.commit(
+            BriefingRecord(
+                id="long",
+                trigger_type="manual",
+                total_count=0,
+                summarized_count=0,
+                privacy_skipped_count=0,
+                noise_skipped_count=0,
+                failed_count=0,
+                content_text=content,
+                push_channel="telegram",
+                push_status="sent",
+            )
+        )
+    telegram = RecordingTelegram()
+    configured = replace(
+        settings,
+        telegram_bot_token="bot-token",
+        telegram_chat_id="123",
+        db_path=db,
+    )
+    bot = Bot(configured, telegram=telegram)
+    asyncio.run(bot._handle_last(123))
+    assert len(telegram.chunks) > 1
+    assert telegram.plain == []
+    for chunk in telegram.chunks:
+        assert chunk
+        assert _fits(chunk, CHUNK_LIMIT)
+        assert chunk.count("<b>") == chunk.count("</b>")
+        assert chunk.count("<b>") >= 1
+
+
+def test_http_port_zero_without_token_reaches_serve(
+    monkeypatch, settings
+) -> None:
+    configured = replace(
+        settings,
+        telegram_bot_token="",
+        telegram_chat_id="",
+        trigger_token="",
+        trigger_port=0,
+    )
+    captured: dict = {}
+
+    async def fake_serve(settings, *, http_only, http_port):
+        captured["settings"] = settings
+        captured["http_port"] = http_port
+        captured["http_only"] = http_only
+
+    monkeypatch.setattr(
+        bot_module.Settings, "from_env", classmethod(lambda cls: configured)
+    )
+    monkeypatch.setattr(bot_module, "_serve", fake_serve)
+    assert (
+        bot_module.main(
+            ["--http-port", "0", "--http-host", "10.0.0.1"]
+        )
+        == 0
+    )
+    assert captured["http_port"] == 0
+    assert captured["settings"].trigger_host == "10.0.0.1"
 
 
 def _free_port() -> int:
@@ -164,13 +317,13 @@ def _free_port() -> int:
     return port
 
 
-def test_http_trigger_bearer(tmp_path: Path) -> None:
-    worker = MockWorkerAPI([_row("http-1", "HTTP trigger", 1_764_376_500)])
+def test_http_trigger_bearer(tmp_path: Path, settings) -> None:
+    source = FakeSource(items=[_item("<http-1@example>", "HTTP trigger", 1_764_376_500)])
     llm = MockLLM(delay=0.0)
-    telegram = MockTelegramAPI()
+    telegram = MockTelegramAPI(token=BOT_TOKEN)
     port = _free_port()
-    settings = _settings(
-        worker,
+    configured = _settings(
+        settings,
         llm,
         telegram,
         tmp_path / "lock",
@@ -180,7 +333,7 @@ def test_http_trigger_bearer(tmp_path: Path) -> None:
     )
 
     async def scenario():
-        trigger = HttpTrigger(settings)
+        trigger = HttpTrigger(configured)
         await trigger.start()
         try:
             async with httpx.AsyncClient(timeout=20) as http:
@@ -202,42 +355,59 @@ def test_http_trigger_bearer(tmp_path: Path) -> None:
             await trigger.stop()
 
     try:
-        asyncio.run(scenario())
-        assert worker.ack_count == 1
+        original = push.build_sources
+        push.build_sources = lambda _settings: [source]
+        try:
+            asyncio.run(scenario())
+        finally:
+            push.build_sources = original
         assert telegram.call_count >= 1
+        with Storage(configured.db_path) as storage:
+            assert storage.latest_briefing() is not None
     finally:
-        worker.close()
         llm.close()
         telegram.close()
 
 
-def _child_env(worker, llm, telegram, lock_path: Path) -> dict[str, str]:
+def _child_env(
+    tmp_path: Path,
+    telegram: MockTelegramAPI,
+    llm: MockLLM | None = None,
+) -> dict[str, str]:
     env = dict(os.environ)
     env.update(
         {
             "PYTHONPATH": str(VPS_ROOT / "src"),
-            "MAILBRIEF_API_BASE_URL": worker.base_url,
-            "API_TOKEN": "test-api-token",
-            "OPENAI_BASE_URL": f"{llm.base_url}/v1",
+            "OPENAI_BASE_URL": (
+                f"{llm.base_url}/v1" if llm is not None else "http://127.0.0.1:1/v1"
+            ),
             "OPENAI_API_KEY": "test-llm-key",
             "OPENAI_MODEL": "mock-model",
             "MAILBRIEF_RULES_PATH": str(VPS_ROOT / "rules.yaml"),
-            "TELEGRAM_BOT_TOKEN": "test-bot-token",
+            "TELEGRAM_BOT_TOKEN": BOT_TOKEN,
             "TELEGRAM_CHAT_ID": "42",
             "MAILBRIEF_TELEGRAM_API_BASE": telegram.base_url,
-            "MAILBRIEF_LOCK_PATH": str(lock_path),
-            "MAILBRIEF_ACK_ID_RETRIES": "2",
+            "MAILBRIEF_LOCK_PATH": str(tmp_path / "lock"),
+            "MAILBRIEF_DB_PATH": str(tmp_path / "mailbrief.db"),
+            "GMAIL_IMAP_USER": "gmail-user",
+            "GMAIL_IMAP_PASSWORD": "gmail-secret",
+            "GMAIL_IMAP_HOST": "127.0.0.1",
+            "GMAIL_IMAP_PORT": "1",
         }
     )
+    for stale in (
+        "MAILBRIEF_STATE_DIR",
+        "MAILBRIEF_DATA_DIR",
+    ):
+        env.pop(stale, None)
     return env
 
 
 def test_flock_second_process_locked_and_no_push(tmp_path: Path) -> None:
-    worker = MockWorkerAPI(load_fixture_rows()[:1])
     llm = MockLLM(delay=0.0)
-    telegram = MockTelegramAPI()
-    lock_path = tmp_path / "shared.lock"
-    env = _child_env(worker, llm, telegram, lock_path)
+    telegram = MockTelegramAPI(token=BOT_TOKEN)
+    lock_path = tmp_path / "lock"
+    env = _child_env(tmp_path, telegram, llm)
     holder_code = (
         "import sys,time\n"
         "from mailbrief.lock import ProcessLock\n"
@@ -274,8 +444,6 @@ def test_flock_second_process_locked_and_no_push(tmp_path: Path) -> None:
         assert result.returncode == 3, result.stderr
         payload = json.loads(result.stdout.strip().splitlines()[-1])
         assert payload["status"] == "locked"
-        assert worker.ack_count == 0
-        assert worker.pending_calls == []
         assert telegram.call_count == 0
     finally:
         holder.terminate()
@@ -297,16 +465,14 @@ def test_flock_second_process_locked_and_no_push(tmp_path: Path) -> None:
         timeout=10,
     )
     assert result.returncode == 0
-    worker.close()
     llm.close()
     telegram.close()
 
 
 def test_cli_peak_rss_under_80mb(tmp_path: Path) -> None:
-    worker = MockWorkerAPI(load_fixture_rows())
     llm = MockLLM(delay=0.0)
-    telegram = MockTelegramAPI()
-    env = _child_env(worker, llm, telegram, tmp_path / "lock")
+    telegram = MockTelegramAPI(token=BOT_TOKEN)
+    env = _child_env(tmp_path, telegram, llm)
     child_code = (
         "import json,sys\n"
         "from mailbrief.cli import main\n"
@@ -327,10 +493,10 @@ def test_cli_peak_rss_under_80mb(tmp_path: Path) -> None:
         marker = json.loads(result.stdout.strip().splitlines()[-1])
         assert marker["rc"] == 0
         assert marker["peak_rss_kb"] < 80 * 1024, marker
-        # Expose the measured value to the report's reproducibility run.
+        # The unreachable IMAP source still delivers one alert without OOM.
+        assert telegram.call_count == 1
         print(f"PHASE3_CLI_PEAK_RSS_KB={marker['peak_rss_kb']}")
     finally:
-        worker.close()
         llm.close()
         telegram.close()
 

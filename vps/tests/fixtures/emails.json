@@ -14,8 +14,7 @@
       "has_attachments": 0,
       "attachment_names": null,
       "received_at": 1764376100,
-      "status": "pending",
-      "retry_count": 0
+      "status": "pending"
     },
     {
       "id": "fixture-02",
@@ -31,8 +30,7 @@
       "has_attachments": 0,
       "attachment_names": null,
       "received_at": 1764376101,
-      "status": "pending",
-      "retry_count": 0
+      "status": "pending"
     },
     {
       "id": "fixture-03",
@@ -48,8 +46,7 @@
       "has_attachments": 0,
       "attachment_names": null,
       "received_at": 1764376102,
-      "status": "pending",
-      "retry_count": 0
+      "status": "pending"
     },
     {
       "id": "fixture-04",
@@ -65,8 +62,7 @@
       "has_attachments": 0,
       "attachment_names": null,
       "received_at": 1764376103,
-      "status": "pending",
-      "retry_count": 0
+      "status": "pending"
     },
     {
       "id": "fixture-05",
@@ -82,8 +78,7 @@
       "has_attachments": 0,
       "attachment_names": null,
       "received_at": 1764376104,
-      "status": "pending",
-      "retry_count": 0
+      "status": "pending"
     },
     {
       "id": "fixture-06",
@@ -99,8 +94,7 @@
       "has_attachments": 0,
       "attachment_names": null,
       "received_at": 1764376110,
-      "status": "pending",
-      "retry_count": 0
+      "status": "pending"
     },
     {
       "id": "fixture-07",
@@ -116,8 +110,7 @@
       "has_attachments": 0,
       "attachment_names": null,
       "received_at": 1764376111,
-      "status": "pending",
-      "retry_count": 0
+      "status": "pending"
     },
     {
       "id": "fixture-08",
@@ -133,8 +126,7 @@
       "has_attachments": 0,
       "attachment_names": null,
       "received_at": 1764376112,
-      "status": "pending",
-      "retry_count": 0
+      "status": "pending"
     },
     {
       "id": "fixture-09",
@@ -150,8 +142,7 @@
       "has_attachments": 0,
       "attachment_names": null,
       "received_at": 1764376120,
-      "status": "pending",
-      "retry_count": 0
+      "status": "pending"
     },
     {
       "id": "fixture-10",
@@ -167,8 +158,7 @@
       "has_attachments": 0,
       "attachment_names": null,
       "received_at": 1764376130,
-      "status": "pending",
-      "retry_count": 0
+      "status": "pending"
     },
     {
       "id": "fixture-11",
@@ -184,8 +174,7 @@
       "has_attachments": 0,
       "attachment_names": null,
       "received_at": 1764376140,
-      "status": "pending",
-      "retry_count": 0
+      "status": "pending"
     },
     {
       "id": "fixture-12",
@@ -201,8 +190,7 @@
       "has_attachments": 0,
       "attachment_names": null,
       "received_at": 1764376150,
-      "status": "pending",
-      "retry_count": 0
+      "status": "pending"
     },
     {
       "id": "fixture-13",
@@ -218,8 +206,7 @@
       "has_attachments": 0,
       "attachment_names": null,
       "received_at": 1764376160,
-      "status": "pending",
-      "retry_count": 0
+      "status": "pending"
     },
     {
       "id": "fixture-14",
@@ -235,8 +222,7 @@
       "has_attachments": 0,
       "attachment_names": null,
       "received_at": 1764376170,
-      "status": "pending",
-      "retry_count": 0
+      "status": "pending"
     },
     {
       "id": "fixture-15",
@@ -252,8 +238,7 @@
       "has_attachments": 0,
       "attachment_names": null,
       "received_at": 1764376180,
-      "status": "pending_privacy",
-      "retry_count": 0
+      "status": "pending_privacy"
     },
     {
       "id": "fixture-16",
@@ -269,8 +254,7 @@
       "has_attachments": 0,
       "attachment_names": null,
       "received_at": 1764376190,
-      "status": "pending",
-      "retry_count": 0
+      "status": "pending"
     },
     {
       "id": "fixture-17",
@@ -286,8 +270,7 @@
       "has_attachments": 0,
       "attachment_names": null,
       "received_at": 1764376200,
-      "status": "pending",
-      "retry_count": 2
+      "status": "pending"
     },
     {
       "id": "fixture-18",
@@ -303,8 +286,7 @@
       "has_attachments": 0,
       "attachment_names": null,
       "received_at": 1764376210,
-      "status": "pending",
-      "retry_count": 0
+      "status": "pending"
     },
     {
       "id": "fixture-19",
@@ -320,8 +302,7 @@
       "has_attachments": 1,
       "attachment_names": "[\"schedule.pdf\", \"photo.jpg\"]",
       "received_at": 1764376220,
-      "status": "pending",
-      "retry_count": 0
+      "status": "pending"
     },
     {
       "id": "fixture-20",
@@ -337,8 +318,7 @@
       "has_attachments": 0,
       "attachment_names": null,
       "received_at": 1764376230,
-      "status": "pending",
-      "retry_count": 0
+      "status": "pending"
     }
   ]
 }

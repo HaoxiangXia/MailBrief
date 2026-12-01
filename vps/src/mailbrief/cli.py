@@ -1,9 +1,10 @@
-"""MailBrief CLI: the cron/manual push-and-ack entrypoint.
+"""MailBrief CLI: the cron/manual push entrypoint.
 
-`python -m mailbrief.cli --once` (and `... run`) fetch the queue, process it,
-push through Telegram and only then `/ack`. `--dry-run` keeps the Phase 2
-diagnostic behaviour (no push, no ack). The process lock is acquired inside
-the job so cron, `/mail` and the HTTP trigger cannot overlap.
+`python -m mailbrief.cli --once` (and `... run`) pull every configured source,
+process in memory, push through Telegram and only then commit locally.
+`--dry-run` fetches and processes with no delivery and no local commit. The
+process lock is acquired inside the job so cron, `/mail` and the HTTP trigger
+cannot overlap.
 """
 
 from __future__ import annotations
@@ -18,22 +19,20 @@ from pathlib import Path
 from .config import ConfigError, PACKAGE_ROOT, Settings, _env
 from .llm import LLMError
 from .pipeline import Pipeline
-from .pipeline_v2 import PipelineV2
 from .push import JobResult, build_sources, run_once
-from .storage import Storage
 from .rules_engine import RuleLoadError
 from .sources.outlook_auth import (
     CONSUMERS_AUTHORITY,
     OutlookAuthRequired,
     OutlookTokenCache,
 )
-from .worker_api import WorkerAPIError
+from .storage import Storage
 
 EXIT_OK = 0
 EXIT_CONFIG = 2
 EXIT_LOCKED = 3
 EXIT_DELIVERY = 4
-EXIT_ACK = 5
+EXIT_COMMIT = 5
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -41,7 +40,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--once",
         action="store_true",
-        help="run one push-and-ack job (cron/manual entrypoint)",
+        help="run one push job (cron/manual entrypoint)",
     )
     parser.add_argument("--trigger", choices=("cron", "manual"), default="cron")
     parser.add_argument("--limit", type=int, default=None)
@@ -49,10 +48,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="fetch/process only; no push, no ack (Phase 2 diagnostic)",
+        help="fetch/process only; no delivery, no local commit",
     )
     sub = parser.add_subparsers(dest="command")
-    run = sub.add_parser("run", help="run one push-and-ack job")
+    run = sub.add_parser("run", help="run one push job")
     run.add_argument("--trigger", choices=("cron", "manual"), default="cron")
     run.add_argument("--limit", type=int, default=None)
     run.add_argument("--briefing-id", default=None)
@@ -73,12 +72,12 @@ def _auth_outlook() -> int:
             file=sys.stderr,
         )
         return EXIT_CONFIG
-    data_dir = Path(
-        _env("MAILBRIEF_DATA_DIR") or str(PACKAGE_ROOT / "data")
-    )
-    token_path = Path(
-        _env("OUTLOOK_TOKEN_PATH") or str(data_dir / "outlook_token.json")
-    )
+    state_raw = _env("MAILBRIEF_STATE_DIR")
+    state_dir = Path(state_raw) if state_raw else None
+    data_raw = _env("MAILBRIEF_DATA_DIR")
+    data_dir = Path(data_raw) if data_raw else (state_dir or PACKAGE_ROOT / "data")
+    token_raw = _env("OUTLOOK_TOKEN_PATH")
+    token_path = Path(token_raw) if token_raw else data_dir / "outlook_token.json"
     authority = _env("OUTLOOK_AUTHORITY") or CONSUMERS_AUTHORITY
     try:
         cache = OutlookTokenCache(client_id, token_path, authority=authority)
@@ -95,8 +94,8 @@ def _exit_code(result: JobResult) -> int:
         return EXIT_LOCKED
     if result.status == "delivery_failed":
         return EXIT_DELIVERY
-    if result.status == "ack_failed":
-        return EXIT_ACK
+    if result.status == "commit_failed":
+        return EXIT_COMMIT
     return EXIT_OK
 
 
@@ -107,12 +106,7 @@ async def _run_dry(
     limit: int | None,
     briefing_id: str | None,
 ) -> int:
-    sources = build_sources(settings)
-    pipeline = (
-        PipelineV2(settings, Storage(settings.db_path), sources)
-        if sources
-        else Pipeline(settings)
-    )
+    pipeline = Pipeline(settings, Storage(settings.db_path), build_sources(settings))
     try:
         stats = await pipeline.run(
             trigger_type=trigger,  # type: ignore[arg-type]
@@ -180,7 +174,7 @@ def main(argv: list[str] | None = None) -> int:
             limit=limit,
             briefing_id=briefing_id,
         )
-    except (ConfigError, RuleLoadError, WorkerAPIError, LLMError) as exc:
+    except (ConfigError, RuleLoadError, LLMError) as exc:
         print(f"mailbrief: {type(exc).__name__}: {exc}", file=sys.stderr)
         return EXIT_CONFIG
 

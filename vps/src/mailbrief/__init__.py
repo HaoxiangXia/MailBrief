@@ -1,4 +1,4 @@
-"""MailBrief VPS processing engine (Phase 3).
+"""MailBrief VPS processing engine (v3.0: two-stage LLM briefings).
 
 Submodules are the public surface. Package-level exports are lazy so importing
 `mailbrief.bot` does not pull in lxml/pydantic/PyYAML through the package root;
@@ -8,7 +8,7 @@ disk or logs it.
 
 from __future__ import annotations
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 _EXPORTS = {
     "BriefingDraft": ("mailbrief.pipeline", "BriefingDraft"),

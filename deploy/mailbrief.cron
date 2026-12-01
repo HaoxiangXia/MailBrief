@@ -1,21 +1,23 @@
-# MailBrief scheduled runs (Phase 3: real push + /ack).
+# MailBrief scheduled v3 pull runs.
 # Install with: bash deploy/install-vps.sh --install-cron
 # @ROOT@ and @STATE_DIR@ are substituted by the installer.
 #
-# Every 30 minutes from 07:00 to 23:30 Asia/Shanghai. The scheduler below uses
-# UTC because Ubuntu/Debian Vixie cron ignores CRON_TZ and the target VM runs
-# Etc/UTC: 23:00-15:30 UTC == 07:00-23:30 Asia/Shanghai. If the VM timezone is
-# changed, update this expression; cron does not evaluate it in CRON_TZ.
+# Four runs per day at 10:00, 14:00, 18:00 and 22:00 Asia/Shanghai. The
+# scheduler below uses UTC because Ubuntu/Debian Vixie cron ignores CRON_TZ and
+# the target VM runs Etc/UTC: 02/06/10/14 UTC == 10/14/18/22 Asia/Shanghai.
+# If the VM timezone is changed, update this expression; cron does not
+# evaluate it in CRON_TZ.
 #
-# The Python entrypoint acquires the shared fcntl.flock itself
-# (MAILBRIEF_LOCK_PATH, set below to @STATE_DIR@/mailbrief.lock), so a manual
-# /mail run or the HTTP trigger cannot overlap with this job. Do not wrap it in
-# shell `flock` on a different path; one lock path must be shared by cron and
-# the bot (deploy/mailbrief-bot.service sets the same Environment=).
+# Cron and the bot use the same deploy/.env, the same MAILBRIEF_STATE_DIR
+# (@STATE_DIR@, holding mailbrief.db and outlook_token.json) and the same lock
+# (@STATE_DIR@/mailbrief.lock). The Python entrypoint acquires the shared
+# fcntl.flock itself, so a manual /mail run or the HTTP trigger cannot overlap
+# with this job. Do not wrap it in shell `flock` on a different path.
 #
-# Exit codes: 0 ok, 2 configuration/API error, 3 another run holds the lock,
-# 4 Telegram delivery failed (no /ack), 5 push succeeded but /ack failed.
-# A nonzero run leaves the queue intact; the next scheduled run retries.
+# Exit codes: 0 ok; 2 configuration/LLM error; 3 another run holds the lock;
+# 4 Telegram delivery failed; 5 delivery succeeded but the local commit failed.
+# A nonzero run leaves cursors unadvanced; the next run retries and dedupes by
+# message_id.
 # BEGIN MAILBRIEF
-*/30 23,0-15 * * * /bin/bash -c 'cd @ROOT@/vps && . @ROOT@/scripts/load_env.sh @ROOT@/deploy/.env && export MAILBRIEF_LOCK_PATH=@STATE_DIR@/mailbrief.lock && exec @ROOT@/vps/.venv/bin/python -m mailbrief.cli --once --trigger cron >> @STATE_DIR@/mailbrief.log 2>&1'
+0 2,6,10,14 * * * /bin/bash -c 'cd @ROOT@/vps && . @ROOT@/scripts/load_env.sh @ROOT@/deploy/.env && export MAILBRIEF_STATE_DIR=@STATE_DIR@ MAILBRIEF_LOCK_PATH=@STATE_DIR@/mailbrief.lock && exec @ROOT@/vps/.venv/bin/python -m mailbrief.cli --once --trigger cron >> @STATE_DIR@/mailbrief.log 2>&1'
 # END MAILBRIEF

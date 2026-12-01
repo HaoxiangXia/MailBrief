@@ -1,13 +1,14 @@
 """Minimal long-poll Telegram bot and optional bearer-authenticated trigger.
 
 Commands:
-- `/mail` runs the same locked push-and-ack job as cron, once;
-- `/last` reads `GET /api/briefings/latest` and sends its stored content.
+- `/mail` runs the same locked push job as cron, once;
+- `/last` sends the latest locally committed briefing (HTML chunks, with the
+  Telegram 400 plain-text fallback inherited from `send_chunks`).
 
 No Telegram framework is used: one `httpx.AsyncClient` for `getUpdates` and
 `sendMessage`, plus a tiny asyncio HTTP server for shortcut apps. Imports of
-the heavy pipeline/worker modules are lazy so an idle bot's import baseline
-stays small. The bot never logs or echoes message bodies.
+the heavy pipeline modules are lazy so an idle bot's import baseline stays
+small. The bot never logs or echoes message bodies.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import hmac
 import json
 import logging
 import sys
+from dataclasses import replace
 
 from .config import ConfigError, Settings
 from .telegram import TelegramClient, TelegramError
@@ -62,19 +64,39 @@ class Bot:
         if not text:
             return False
         command = text.split()[0].split("@", 1)[0].lower()
-        if command == "/mail":
-            await self._handle_mail(chat_id)
-            return True
-        if command == "/last":
-            await self._handle_last(chat_id)
+        try:
+            if command == "/mail":
+                await self._handle_mail(chat_id)
+                return True
+            if command == "/last":
+                await self._handle_last(chat_id)
+                return True
+        except Exception as exc:  # one bad command must not kill the poll loop
+            logger.warning(
+                "bot: command %s failed: %s", command, type(exc).__name__
+            )
+            try:
+                await self._reply(chat_id, "⚠️ 命令执行失败，请稍后重试")
+            except Exception:
+                pass
             return True
         return False
 
     async def _handle_mail(self, chat_id: int | str) -> None:
         # Lazy import keeps `import mailbrief.bot` light.
         from .push import run_once
+        from .rules_engine import RuleLoadError
 
-        result = await run_once(self.settings, trigger_type="manual")
+        try:
+            result = await run_once(self.settings, trigger_type="manual")
+        except (ConfigError, RuleLoadError) as exc:
+            await self._reply(chat_id, f"⚠️ 配置错误：{exc}")
+            return
+        except Exception as exc:  # keep the bot process alive
+            logger.warning("bot: /mail failed: %s", type(exc).__name__)
+            await self._reply(chat_id, f"❌ 运行失败：{type(exc).__name__}")
+            return
+
         stats = result.stats
         if result.status == "locked":
             await self._reply(chat_id, "⏳ 已有任务正在运行，请稍后再试")
@@ -82,11 +104,16 @@ class Bot:
         if result.status == "delivery_failed":
             await self._reply(chat_id, f"❌ 推送失败：{result.error or 'unknown'}")
             return
-        if result.status == "ack_failed":
-            await self._reply(chat_id, f"⚠️ 已推送但确认失败：{result.error or 'unknown'}")
+        if result.status == "commit_failed":
+            await self._reply(
+                chat_id, f"⚠️ 已推送但本地提交失败：{result.error or 'unknown'}"
+            )
             return
         if stats is None or (stats.total == 0 and not stats.source_errors):
             await self._reply(chat_id, "📭 暂无待处理邮件")
+            return
+        if stats.alert_suppressed:
+            await self._reply(chat_id, "ℹ️ 同类同步异常仍在冷却期内，未重复推送")
             return
         if stats.total == 0 and stats.source_errors:
             await self._reply(
@@ -103,42 +130,28 @@ class Bot:
         )
 
     async def _handle_last(self, chat_id: int | str) -> None:
-        content: str | None = None
-        if self.settings.db_path.exists():
-            try:
-                from .storage import Storage
-
-                with Storage(self.settings.db_path) as storage:
-                    latest = storage.latest_briefing()
-                content = latest.content_text if latest else None
-            except Exception as exc:
-                logger.warning(
-                    "bot: local briefing read failed: %s", type(exc).__name__
-                )
-                await self._reply(chat_id, "⚠️ 读取简报失败")
-                return
-            if not content:
-                await self._reply(chat_id, "📭 暂无历史简报")
-                return
-        else:
-            from .worker_api import WorkerAPI, WorkerAPIError
-
-            try:
-                async with WorkerAPI(self.settings) as api:
-                    latest = await api.fetch_latest_briefing()
-            except WorkerAPIError as exc:
-                await self._reply(chat_id, f"⚠️ 读取简报失败：{exc}")
-                return
-            content = (
-                latest.briefing.content_text
-                if latest.briefing is not None
-                else None
-            )
-            if not content:
-                await self._reply(chat_id, "📭 暂无历史简报")
-                return
+        if not self.settings.db_path.exists():
+            await self._reply(chat_id, "📭 暂无历史简报")
+            return
         try:
-            await self._telegram.send_plain(content, chat_id=chat_id)
+            from .storage import Storage
+
+            with Storage(self.settings.db_path) as storage:
+                latest = storage.latest_briefing()
+        except Exception as exc:
+            logger.warning("bot: local briefing read failed: %s", type(exc).__name__)
+            await self._reply(chat_id, "⚠️ 读取简报失败")
+            return
+        content = latest.content_text if latest else None
+        if not content:
+            await self._reply(chat_id, "📭 暂无历史简报")
+            return
+        from .briefing import CHUNK_LIMIT, split_html_balanced
+
+        try:
+            await self._telegram.send_chunks(
+                split_html_balanced(content, CHUNK_LIMIT), chat_id=chat_id
+            )
         except TelegramError as exc:
             await self._reply(chat_id, f"❌ 发送失败：{exc.reason}")
 
@@ -314,15 +327,10 @@ def main(argv: list[str] | None = None) -> int:
             if args.no_http
             else (settings.trigger_port if args.http_port is None else args.http_port)
         )
-        if args.http_port is not None and not settings.trigger_token:
+        if http_port > 0 and not settings.trigger_token:
             raise ConfigError("--http-port requires MAILBRIEF_TRIGGER_TOKEN")
         if args.http_host is not None:
-            settings = settings.__class__(
-                **{
-                    **settings.__dict__,
-                    "trigger_host": args.http_host,
-                }
-            )
+            settings = replace(settings, trigger_host=args.http_host)
         if args.http_only and http_port <= 0:
             raise ConfigError("--http-only requires a trigger port")
         asyncio.run(_serve(settings, http_only=args.http_only, http_port=http_port))

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import imaplib
 import quopri
 import re
@@ -16,10 +17,18 @@ from email.utils import getaddresses, parseaddr, parsedate_to_datetime
 from typing import Any, Callable, Protocol
 
 from ..config import ImapAccountConfig
-from .base import EmailItem, SourceError, SourceFetchResult, synthetic_message_id
+from .base import (
+    EmailItem,
+    KnownMessageId,
+    SourceError,
+    SourceFetchResult,
+    synthetic_message_id,
+)
 
 MAX_BODY_BYTES = 64 * 1024
 _SIZE_RE = re.compile(rb"RFC822\.SIZE\s+(\d+)", re.IGNORECASE)
+_BASE64_NOISE_RE = re.compile(rb"[^A-Za-z0-9+/]")
+_QP_TRAILING_RE = re.compile(rb"=[0-9A-Fa-f]{0,1}\Z")
 
 
 class ImapClientLike(Protocol):
@@ -106,14 +115,6 @@ def _param(value: Any, name: str) -> str | None:
     return None
 
 
-def _contains_token(value: Any, token: str) -> bool:
-    if isinstance(value, str):
-        return value.lower() == token
-    if isinstance(value, list):
-        return any(_contains_token(item, token) for item in value)
-    return False
-
-
 def _is_part(value: Any) -> bool:
     return (
         isinstance(value, list)
@@ -123,10 +124,26 @@ def _is_part(value: Any) -> bool:
     )
 
 
+def _disposition(node: Any) -> str | None:
+    """Return the part's Content-Disposition token ("inline"/"attachment")."""
+    if not isinstance(node, list):
+        return None
+    for item in node:
+        if (
+            isinstance(item, list)
+            and len(item) >= 2
+            and isinstance(item[0], str)
+            and item[0].lower() in {"inline", "attachment"}
+            and (item[1] is None or isinstance(item[1], list))
+        ):
+            return item[0].lower()
+    return None
+
+
 def _collect_filenames(value: Any) -> list[str]:
     names: list[str] = []
     if isinstance(value, list):
-        if _is_part(value) and _contains_token(value, "inline"):
+        if _is_part(value) and _disposition(value) == "inline":
             return names
         for index, item in enumerate(value):
             if isinstance(item, str) and item.lower() in {"name", "filename"}:
@@ -145,9 +162,13 @@ def _walk_parts(
     node: Any,
     prefix: str,
     text_parts: list[tuple[str, str, Any]],
+    *,
+    blocked: bool = False,
 ) -> None:
     if not isinstance(node, list) or not node:
         return
+    if _disposition(node) == "attachment":
+        blocked = True
     if isinstance(node[0], list):
         # Multipart BODYSTRUCTURE: child parts are the leading list items.
         for index, child in enumerate(node, start=1):
@@ -156,7 +177,10 @@ def _walk_parts(
                     child,
                     f"{prefix}.{index}" if prefix else str(index),
                     text_parts,
+                    blocked=blocked,
                 )
+        return
+    if blocked:
         return
     if len(node) >= 2 and isinstance(node[0], str) and isinstance(node[1], str):
         kind = f"{node[0]}/{node[1]}".lower()
@@ -166,7 +190,7 @@ def _walk_parts(
 
 def _body_plan(
     structure: list[Any],
-) -> tuple[str, str, tuple[str, ...], str | None, str | None]:
+) -> tuple[str, str, tuple[str, ...], str | None, str | None, int | None]:
     text_parts: list[tuple[str, str, Any]] = []
     _walk_parts(structure, "", text_parts)
     chosen = next((part for part in text_parts if part[1] == "text/plain"), None)
@@ -174,7 +198,7 @@ def _body_plan(
         chosen = next((part for part in text_parts if part[1] == "text/html"), None)
     names = tuple(_collect_filenames(structure))
     if chosen is None:
-        return "", "text", names, None, None
+        return "", "text", names, None, None, None
     part_id, kind, node = chosen
     charset = None
     if len(node) >= 3:
@@ -182,12 +206,14 @@ def _body_plan(
     transfer_encoding = (
         node[5] if len(node) > 5 and isinstance(node[5], str) else None
     )
+    part_size = node[6] if len(node) > 6 and isinstance(node[6], int) else None
     return (
         part_id,
         "html" if kind == "text/html" else "text",
         names,
         charset,
         transfer_encoding,
+        part_size,
     )
 
 
@@ -226,16 +252,32 @@ def _response_meta(data: list[Any]) -> bytes:
     return b" ".join(fragments)
 
 
-def _decode_body(raw: bytes, transfer_encoding: str | None, charset: str | None) -> str:
-    data = raw[:MAX_BODY_BYTES]
-    encoding = (transfer_encoding or "").upper()
+def _decode_base64(raw: bytes) -> bytes:
+    compact = _BASE64_NOISE_RE.sub(b"", raw)
+    if len(compact) % 4 == 1:
+        compact = compact[:-1]
+    payload = compact + b"=" * (-len(compact) % 4)
+    if not payload:
+        return b""
     try:
-        if encoding == "BASE64":
-            data = base64.b64decode(data + b"===", validate=False)
-        elif encoding == "QUOTED-PRINTABLE":
-            data = quopri.decodestring(data)
-    except Exception:
-        data = raw[:MAX_BODY_BYTES]
+        return base64.b64decode(payload, validate=False)
+    except (binascii.Error, ValueError):
+        return b""
+
+
+def _decode_quoted_printable(raw: bytes) -> bytes:
+    return quopri.decodestring(_QP_TRAILING_RE.sub(b"", raw))
+
+
+def _decode_body(raw: bytes, transfer_encoding: str | None, charset: str | None) -> str:
+    encoding = (transfer_encoding or "").strip().upper()
+    data = raw
+    if encoding == "BASE64":
+        data = _decode_base64(raw)
+    elif encoding == "QUOTED-PRINTABLE":
+        data = _decode_quoted_printable(raw)
+    if len(data) > MAX_BODY_BYTES:
+        data = data[:MAX_BODY_BYTES]
     try:
         return data.decode(charset or "utf-8", "replace")
     except LookupError:
@@ -332,18 +374,29 @@ class ImapSource:
             attachment_names,
             charset,
             transfer_encoding,
+            part_size,
         ) = _body_plan(structure)
         size_match = _SIZE_RE.search(meta)
         size = int(size_match.group(1)) if size_match else 0
 
         body = b""
+        is_truncated = False
         if part_id:
             status, body_data = client.uid(
-                "FETCH", str(uid), f"(BODY.PEEK[{part_id}])"
+                "FETCH",
+                str(uid),
+                f"(BODY.PEEK[{part_id}]<0.{MAX_BODY_BYTES}>)",
             )
             if status != "OK":
                 raise SourceError("imap", "fetch_body_failed")
             body = _response_bytes(list(body_data or []))
+            # Only a part that really exceeds the budget is marked truncated.
+            if part_size is not None:
+                is_truncated = part_size > MAX_BODY_BYTES
+            if len(body) > MAX_BODY_BYTES:
+                is_truncated = True
+            elif part_size is None and len(body) >= MAX_BODY_BYTES:
+                is_truncated = True
         text = _decode_body(body, transfer_encoding, charset) if body else ""
         (
             message_id,
@@ -367,6 +420,7 @@ class ImapSource:
             attachment_names=attachment_names,
             size=size,
             source_uid=str(uid),
+            is_truncated=is_truncated,
         )
 
     def _fetch_sync(
@@ -374,6 +428,7 @@ class ImapSource:
         cursor: str | None,
         uidvalidity: str | None,
         last_sync_at: int | None,
+        max_items: int | None = None,
     ) -> SourceFetchResult:
         client = self._client_factory()
         now = int(self._clock())
@@ -422,6 +477,9 @@ class ImapSource:
                     if uid > previous_last_uid
                 ]
 
+            # Oldest UID first; only the first `max_items` bodies are downloaded.
+            if max_items is not None:
+                uids = uids[:max_items]
             items = tuple(self._fetch_message(client, uid) for uid in uids)
             next_uid = max(uids) if uids else previous_last_uid
             return SourceFetchResult(
@@ -447,9 +505,20 @@ class ImapSource:
         *,
         uidvalidity: str | None = None,
         last_sync_at: int | None = None,
+        max_items: int | None = None,
+        known_message_id: KnownMessageId | None = None,
     ) -> SourceFetchResult:
+        # UID cursors already guarantee progress; the hook is Graph-only.
+        del known_message_id
+        if max_items is not None and max_items <= 0:
+            return SourceFetchResult(
+                account=self.account,
+                next_cursor=cursor,
+                uidvalidity=uidvalidity,
+                last_sync_at=int(self._clock()),
+            )
         return await asyncio.to_thread(
-            self._fetch_sync, cursor, uidvalidity, last_sync_at
+            self._fetch_sync, cursor, uidvalidity, last_sync_at, max_items
         )
 
 

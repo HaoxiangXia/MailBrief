@@ -15,15 +15,13 @@ from mailbrief.config import Settings  # noqa: E402
 @pytest.fixture
 def settings(tmp_path: Path) -> Settings:
     return Settings(
-        api_base_url="http://127.0.0.1:1",
-        api_token="test-api-token",
         llm_base_url="http://127.0.0.1:1/v1",
         llm_api_key="test-llm-key",
         llm_model="mock-model",
         rules_path=VPS_ROOT / "rules.yaml",
-        imap_cursor_path=tmp_path / "imap_cursor.json",
         llm_backoff_base=0.005,
         llm_max_attempts=3,
+        alert_cooldown_seconds=21600,
     )
 
 

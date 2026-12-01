@@ -21,7 +21,7 @@ _AMOUNT_RE = re.compile(
     r"|\d+(?:,\d{3})*(?:\.\d{1,2})?\s*(?:元|美元|RMB|CNY|USD)",
     re.IGNORECASE,
 )
-_DIGIT_RE = re.compile(r"\d+")
+_CODE_RE = re.compile(r"(?<!\d)\d{4,8}(?!\d)")
 
 
 @dataclass(frozen=True)
@@ -34,10 +34,14 @@ class _Candidate:
 
 
 def mask_privacy_subject(subject: str | None) -> str:
-    """Mask amounts first, then every remaining digit run, for L2 display."""
+    """Mask amounts, then 4-8 digit runs, for L2 display.
+
+    Short context digits (`11月`, `Q4`, `2FA`) and long numbers (phone/card,
+    handled by L3 for bodies) stay readable; 9+ digit runs are not codes.
+    """
     text = subject or ""
     text = _AMOUNT_RE.sub("[AMOUNT]", text)
-    text = _DIGIT_RE.sub("[CODE]", text)
+    text = _CODE_RE.sub("[CODE]", text)
     return text
 
 

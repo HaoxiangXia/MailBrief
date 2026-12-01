@@ -2,10 +2,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 import yaml
 
 from mailbrief.redaction import Redactor, apply_budget, mask_privacy_subject
-from mailbrief.rules_engine import RulesStore, classify
+from mailbrief.rules_engine import RuleLoadError, RulesStore, classify
 
 from tests.helpers import FIXTURES_DIR, load_fixture_rows
 
@@ -31,15 +32,69 @@ def test_l1_l2_classification_uses_rules_yaml() -> None:
     assert classify(rules, "deals@shopnow.example", "广告 账单", "") == "noise"
 
 
-def test_l2_subject_masks_amounts_and_all_digits() -> None:
-    masked = mask_privacy_subject(
-        f"您的信用卡账单金额 12,345.67 元，卡号 {BANK_CARD}，12月5日前还款"
-    )
-    assert "12,345.67" not in masked
-    assert BANK_CARD not in masked
-    assert "[AMOUNT]" in masked
-    assert "[CODE]" in masked
-    assert not any(char.isdigit() for char in masked)
+def test_l2_account_takeover_subject_terms_classify_privacy() -> None:
+    rules = _rules()
+    for subject in (
+        "Your verification code",
+        "New security code",
+        "Your passcode changed",
+        "One-time sign-in link",
+        "Reset password requested",
+        "Your magic link",
+        "Your login link",
+        "您的验证码",
+        "通知：动态码",
+        "校验码 1234",
+        "安全码已更新",
+        "重置密码",
+        "登录链接",
+    ):
+        assert classify(rules, "no-reply@accounts.example", subject, "") == "privacy", subject
+
+
+def test_l2_account_takeover_body_terms_and_otp_boundary() -> None:
+    rules = _rules()
+    for body in (
+        "Your one-time password is 123456",
+        "The otp expires in 5 minutes",
+        "Enter the verification code shown",
+        "请使用动态码登录",
+    ):
+        assert classify(rules, "no-reply@accounts.example", "Account notice", body) == "privacy", body
+    # `\botp\b` must not fire on embedded substrings.
+    assert classify(rules, "alice@company.example", "Photos from the trip", "") is None
+    assert classify(rules, "alice@company.example", "Hotpot dinner", "") is None
+    assert classify(rules, "alice@company.example", "Trip", "The photos are attached") is None
+
+
+def test_l2_bare_code_is_never_a_keyword() -> None:
+    rules = _rules()
+    assert classify(rules, "alice@company.example", "Code review notes", "") is None
+    assert classify(rules, "alice@company.example", "Weekly sync", "Please review the code.") is None
+
+
+def test_l2_subject_masks_amounts_and_four_to_eight_digit_codes() -> None:
+    masked = mask_privacy_subject("您的信用卡账单 12,345.67 元，验证码 123456")
+    assert masked == "您的信用卡账单 [AMOUNT]，验证码 [CODE]"
+
+
+def test_l2_subject_keeps_years_short_digits_and_long_numbers() -> None:
+    assert mask_privacy_subject("2026年11月账单") == "[CODE]年11月账单"
+    assert mask_privacy_subject("Q4 2FA upgrade, v2.3") == "Q4 2FA upgrade, v2.3"
+    assert mask_privacy_subject("您的验证码 123456") == "您的验证码 [CODE]"
+    assert mask_privacy_subject("code " + "12345678") == "code [CODE]"
+    # 9+ digit runs are phone/card/account numbers, not 4-8 digit codes.
+    assert mask_privacy_subject("卡号 " + BANK_CARD) == "卡号 " + BANK_CARD
+    assert mask_privacy_subject("ref " + "123456789") == "ref " + "123456789"
+
+
+def test_invalid_subject_pattern_raises_rule_load_error(tmp_path: Path) -> None:
+    document = yaml.safe_load((VPS_ROOT / "rules.yaml").read_text(encoding="utf-8"))
+    document["privacy"]["subject_patterns"] = ["(unclosed"]
+    rules_path = tmp_path / "rules.yaml"
+    rules_path.write_text(yaml.safe_dump(document, allow_unicode=True), encoding="utf-8")
+    with pytest.raises(RuleLoadError, match="subject_patterns"):
+        RulesStore(rules_path).load()
 
 
 def test_l3_numbered_entities_stable_and_incrementing() -> None:
@@ -121,3 +176,13 @@ def test_fixture_rows_feed_classification_without_bodies_to_llm() -> None:
     assert classify(rules, bank["from_addr"], bank["subject"], bank["body_text"]) == "privacy"
     assert classify(rules, ad["from_addr"], ad["subject"], ad["body_text"]) == "noise"
     assert classify(rules, normal["from_addr"], normal["subject"], normal["body_text"]) is None
+
+
+def test_classify_with_reason_reports_four_noise_categories() -> None:
+    from mailbrief.rules_engine import classify_with_reason
+
+    rules = _rules()
+    assert classify_with_reason(rules, "deals@shop.example", "Hi", "") == ("noise", "sender")
+    assert classify_with_reason(rules, "hi@mailchimp.com", "Hi", "") == ("noise", "domain")
+    assert classify_with_reason(rules, "friend@example.com", "限时优惠", "") == ("noise", "subject")
+    assert classify_with_reason(rules, "friend@example.com", "Hi", "点击退订") == ("noise", "body")

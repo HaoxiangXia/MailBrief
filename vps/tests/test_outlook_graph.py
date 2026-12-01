@@ -3,13 +3,20 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
 import pytest
 
 from mailbrief.sources.base import SourceError
-from mailbrief.sources.outlook_graph import PREFER, SELECT, OutlookGraphSource
+from mailbrief.sources.outlook_graph import (
+    MAX_BODY_CHARS,
+    PREFER,
+    SELECT,
+    OutlookGraphSource,
+)
 
 
 def _message(
@@ -42,11 +49,12 @@ def _cursor(
 def _source(
     handler,
     *,
-    token: str = "token",
+    token: Any = "token",
     clock=lambda: 1000.0,
 ) -> OutlookGraphSource:
+    provider = token if callable(token) else (lambda: token)
     return OutlookGraphSource(
-        lambda: token,
+        provider,
         http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
         clock=clock,
     )
@@ -454,3 +462,313 @@ def test_malformed_graph_json_is_source_error() -> None:
     with pytest.raises(SourceError) as raised:
         _run(_source(handler).fetch(None))
     assert raised.value.reason == "response_not_json"
+
+
+def _iso(ts: int) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def test_oversized_body_content_is_truncated_and_flagged() -> None:
+    oversized = _message("<big@example.com>")
+    oversized["body"] = {
+        "contentType": "text",
+        "content": "x" * (MAX_BODY_CHARS + 500),
+    }
+    small = _message("<small@example.com>")
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://graph.microsoft.com/inbox-delta":
+            return httpx.Response(
+                200,
+                json={
+                    "value": [oversized, small],
+                    "@odata.deltaLink": "inbox-delta-2",
+                },
+            )
+        if url == "https://graph.microsoft.com/junk-delta":
+            return httpx.Response(
+                200, json={"value": [], "@odata.deltaLink": "junk-delta-2"}
+            )
+        raise AssertionError(f"unexpected request: {url}")
+
+    result = _run(_source(handler).fetch(_cursor()))
+    big_item, small_item = result.items
+    assert len(big_item.body_text) == MAX_BODY_CHARS
+    assert big_item.is_truncated is True
+    assert small_item.body_text == "body text"
+    assert small_item.is_truncated is False
+
+
+def test_token_provider_runs_in_worker_thread() -> None:
+    threads: list[threading.Thread] = []
+
+    def provider() -> str:
+        threads.append(threading.current_thread())
+        return "token"
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://graph.microsoft.com/inbox-delta":
+            return httpx.Response(
+                200, json={"value": [], "@odata.deltaLink": "inbox-delta-2"}
+            )
+        if url == "https://graph.microsoft.com/junk-delta":
+            return httpx.Response(
+                200, json={"value": [], "@odata.deltaLink": "junk-delta-2"}
+            )
+        raise AssertionError(f"unexpected request: {url}")
+
+    _run(_source(handler, token=provider).fetch(_cursor()))
+    assert threads
+    assert threads[0] is not threading.main_thread()
+
+
+def test_410_without_last_sync_uses_24h_fallback_window() -> None:
+    now = 1_764_376_300
+    old = now - 90_000
+    recent = now - 3_600
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://graph.microsoft.com/old-inbox":
+            return httpx.Response(410, json={"error": "sync state gone"})
+        if request.url.path == "/v1.0/me/mailFolders/inbox/messages/delta":
+            assert request.url.params["$select"] == SELECT
+            assert "$filter" not in request.url.params
+            return httpx.Response(
+                200,
+                json={
+                    "value": [
+                        _message("<old@example.com>", received=_iso(old)),
+                        _message("<recent@example.com>", received=_iso(recent)),
+                    ],
+                    "@odata.deltaLink": "rebuilt-inbox",
+                },
+            )
+        if url == "https://graph.microsoft.com/junk-delta":
+            return httpx.Response(
+                200, json={"value": [], "@odata.deltaLink": "junk-delta-2"}
+            )
+        raise AssertionError(f"unexpected request: {url}")
+
+    result = _run(
+        _source(handler, clock=lambda: float(now)).fetch(
+            _cursor("https://graph.microsoft.com/old-inbox"),
+            last_sync_at=None,
+        )
+    )
+    assert [item.message_id for item in result.items] == ["<recent@example.com>"]
+
+
+def test_known_messages_skip_before_cap_and_progress_next_round() -> None:
+    rows = [_message(f"<m{index}@example.com>") for index in range(10)]
+    known: set[str] = {f"<m{index}@example.com>" for index in range(5)}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://graph.microsoft.com/inbox-delta":
+            return httpx.Response(
+                200,
+                json={"value": rows, "@odata.deltaLink": "inbox-delta-2"},
+            )
+        if url == "https://graph.microsoft.com/junk-delta":
+            return httpx.Response(
+                200, json={"value": [], "@odata.deltaLink": "junk-delta-2"}
+            )
+        raise AssertionError(f"unexpected request: {url}")
+
+    first = _run(
+        _source(handler).fetch(
+            _cursor(),
+            max_items=3,
+            known_message_id=lambda message_id: message_id in known,
+        )
+    )
+    assert [item.message_id for item in first.items] == [
+        "<m5@example.com>",
+        "<m6@example.com>",
+        "<m7@example.com>",
+    ]
+    assert first.next_cursor is None
+
+    known.update(item.message_id for item in first.items)
+    second = _run(
+        _source(handler).fetch(
+            _cursor(),
+            max_items=3,
+            known_message_id=lambda message_id: message_id in known,
+        )
+    )
+    assert [item.message_id for item in second.items] == [
+        "<m8@example.com>",
+        "<m9@example.com>",
+    ]
+    assert json.loads(second.next_cursor or "") == {
+        "inbox": "inbox-delta-2",
+        "junk": "junk-delta-2",
+    }
+
+
+def test_known_message_skips_attachment_fetch() -> None:
+    message = _message("<known@example.com>", has_attachments=True)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "attachments" in url:
+            raise AssertionError("attachments must not be fetched for known ids")
+        if url == "https://graph.microsoft.com/inbox-delta":
+            return httpx.Response(
+                200,
+                json={"value": [message], "@odata.deltaLink": "inbox-delta-2"},
+            )
+        if url == "https://graph.microsoft.com/junk-delta":
+            return httpx.Response(
+                200, json={"value": [], "@odata.deltaLink": "junk-delta-2"}
+            )
+        raise AssertionError(f"unexpected request: {url}")
+
+    result = _run(
+        _source(handler).fetch(
+            _cursor(),
+            known_message_id=lambda message_id: message_id == "<known@example.com>",
+        )
+    )
+    assert result.items == ()
+    assert json.loads(result.next_cursor or "")["inbox"] == "inbox-delta-2"
+
+
+def test_410_rebuild_with_known_prefix_still_advances_cursor() -> None:
+    rows = [_message(f"<r{index}@example.com>") for index in range(10)]
+    known = {f"<r{index}@example.com>" for index in range(7)}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://graph.microsoft.com/old-inbox":
+            return httpx.Response(410, json={"error": "sync state gone"})
+        if request.url.path == "/v1.0/me/mailFolders/inbox/messages/delta":
+            return httpx.Response(
+                200,
+                json={"value": rows, "@odata.deltaLink": "rebuilt-inbox"},
+            )
+        if url == "https://graph.microsoft.com/junk-delta":
+            return httpx.Response(
+                200, json={"value": [], "@odata.deltaLink": "junk-delta-2"}
+            )
+        raise AssertionError(f"unexpected request: {url}")
+
+    result = _run(
+        _source(handler, clock=lambda: 1_000_000.0).fetch(
+            _cursor("https://graph.microsoft.com/old-inbox"),
+            last_sync_at=None,
+            max_items=3,
+            known_message_id=lambda message_id: message_id in known,
+        )
+    )
+    assert [item.message_id for item in result.items] == [
+        "<r7@example.com>",
+        "<r8@example.com>",
+        "<r9@example.com>",
+    ]
+    assert json.loads(result.next_cursor or "") == {
+        "inbox": "rebuilt-inbox",
+        "junk": "junk-delta-2",
+    }
+
+
+def test_max_items_caps_single_page_and_withholds_partial_cursor() -> None:
+    rows = [_message(f"<m{index}@example.com>") for index in range(10)]
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://graph.microsoft.com/inbox-delta":
+            return httpx.Response(
+                200,
+                json={"value": rows, "@odata.deltaLink": "inbox-delta-2"},
+            )
+        if url == "https://graph.microsoft.com/junk-delta":
+            return httpx.Response(
+                200, json={"value": [], "@odata.deltaLink": "junk-delta-2"}
+            )
+        raise AssertionError(f"unexpected request: {url}")
+
+    result = _run(_source(handler).fetch(_cursor(), max_items=3))
+    assert [item.message_id for item in result.items] == [
+        "<m0@example.com>",
+        "<m1@example.com>",
+        "<m2@example.com>",
+    ]
+    assert result.next_cursor is None
+
+
+def test_max_items_stops_mid_second_page_without_delta_link() -> None:
+    page_one = [_message("<p1a@example.com>"), _message("<p1b@example.com>")]
+    page_two = [_message(f"<p2-{index}@example.com>") for index in range(10)]
+    inbox_requests: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://graph.microsoft.com/inbox-delta-0":
+            inbox_requests.append(url)
+            return httpx.Response(
+                200,
+                json={
+                    "value": page_one,
+                    "@odata.nextLink": "https://graph.microsoft.com/inbox-page=2",
+                },
+            )
+        if url == "https://graph.microsoft.com/inbox-page=2":
+            inbox_requests.append(url)
+            return httpx.Response(
+                200,
+                json={
+                    "value": page_two,
+                    "@odata.deltaLink": "inbox-delta-2",
+                },
+            )
+        if url == "https://graph.microsoft.com/junk-delta":
+            return httpx.Response(
+                200, json={"value": [], "@odata.deltaLink": "junk-delta-2"}
+            )
+        raise AssertionError(f"unexpected request: {url}")
+
+    result = _run(
+        _source(handler).fetch(
+            _cursor(
+                "https://graph.microsoft.com/inbox-delta-0",
+                "https://graph.microsoft.com/junk-delta",
+            ),
+            max_items=3,
+        )
+    )
+    assert [item.message_id for item in result.items] == [
+        "<p1a@example.com>",
+        "<p1b@example.com>",
+        "<p2-0@example.com>",
+    ]
+    assert len(inbox_requests) == 2
+    assert result.next_cursor is None
+
+
+def test_max_items_exactly_at_delta_link_advances_cursor() -> None:
+    rows = [_message(f"<exact{index}@example.com>") for index in range(3)]
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://graph.microsoft.com/inbox-delta":
+            return httpx.Response(
+                200,
+                json={"value": rows, "@odata.deltaLink": "inbox-delta-2"},
+            )
+        if url == "https://graph.microsoft.com/junk-delta":
+            return httpx.Response(
+                200, json={"value": [], "@odata.deltaLink": "junk-delta-2"}
+            )
+        raise AssertionError(f"unexpected request: {url}")
+
+    result = _run(_source(handler).fetch(_cursor(), max_items=3))
+    assert len(result.items) == 3
+    assert json.loads(result.next_cursor or "") == {
+        "inbox": "inbox-delta-2",
+        "junk": "junk-delta-2",
+    }

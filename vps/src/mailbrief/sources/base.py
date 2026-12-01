@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Callable, Protocol
+
+KnownMessageId = Callable[[str], bool]
 
 
 class SourceError(RuntimeError):
@@ -31,6 +33,7 @@ class EmailItem:
     attachment_names: tuple[str, ...] = ()
     size: int = 0
     source_uid: str | None = None
+    is_truncated: bool = False
 
 
 @dataclass(frozen=True)
@@ -57,6 +60,8 @@ class Source(Protocol):
         *,
         uidvalidity: str | None = None,
         last_sync_at: int | None = None,
+        max_items: int | None = None,
+        known_message_id: KnownMessageId | None = None,
     ) -> SourceFetchResult: ...
 
 
@@ -105,6 +110,8 @@ async def fetch_safely(
     *,
     uidvalidity: str | None = None,
     last_sync_at: int | None = None,
+    max_items: int | None = None,
+    known_message_id: KnownMessageId | None = None,
 ) -> SourceFetchResult:
     """Run one source without letting its failure abort the other sources."""
     try:
@@ -112,6 +119,8 @@ async def fetch_safely(
             cursor,
             uidvalidity=uidvalidity,
             last_sync_at=last_sync_at,
+            max_items=max_items,
+            known_message_id=known_message_id,
         )
     except SourceError as exc:
         return failed(
@@ -133,6 +142,7 @@ async def fetch_safely(
 
 __all__ = [
     "EmailItem",
+    "KnownMessageId",
     "Source",
     "SourceError",
     "SourceFetchResult",

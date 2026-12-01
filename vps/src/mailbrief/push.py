@@ -1,10 +1,11 @@
-"""Real push-and-ack entrypoint shared by cron, `/mail` and the HTTP trigger.
+"""Real push entrypoint shared by cron, `/mail` and the HTTP trigger.
 
-The lock is acquired before any queue request. If another run owns it, the
-caller receives a `locked` result and nothing is fetched, pushed or acked.
-Delivery is the pipeline's callback: render escaped HTML, send every chunk
-sequentially, return a success receipt only after the last HTTP 200; the
-pipeline then performs `/ack`.
+There is no Worker fallback: at least one mailbox source must be configured.
+The flock is acquired before any source is fetched; if another run owns it the
+caller receives `locked` and nothing is pulled or pushed. Delivery renders
+escaped HTML and sends every chunk sequentially; only after the last HTTP 200
+does the pipeline write the briefing, email metadata and cursors in one local
+SQLite transaction.
 """
 
 from __future__ import annotations
@@ -12,11 +13,10 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 
-from .config import ConfigError, Settings
 from .briefing import BriefingRenderer
-from .lock import ProcessLock, LockError
+from .config import ConfigError, Settings
+from .lock import LockError, ProcessLock
 from .pipeline import DeliveryReceipt, Pipeline, RunStats
-from .pipeline_v2 import PipelineV2
 from .sources.base import Source, SourceError
 from .sources.imap_client import ImapSource
 from .sources.outlook_auth import OutlookAuthRequired, OutlookTokenCache
@@ -45,12 +45,19 @@ def build_sources(settings: Settings) -> list[Source]:
         sources.append(OutlookGraphSource(token))
     for account in settings.imap_accounts:
         sources.append(ImapSource(account))
+    if not sources:
+        raise ConfigError(
+            "no email source configured: set OUTLOOK_CLIENT_ID or "
+            "GMAIL_IMAP_USER/GMAIL_IMAP_PASSWORD or "
+            "QQ_IMAP_USER/QQ_IMAP_PASSWORD"
+        )
     return sources
 
 
 @dataclass
 class JobResult:
-    status: str  # ok | locked | delivery_failed | ack_failed
+    # ok | locked | delivery_failed | commit_failed
+    status: str
     stats: RunStats | None = None
     error: str | None = None
 
@@ -85,14 +92,11 @@ async def run_once(
     try:
         renderer = BriefingRenderer()
         sources = build_sources(settings)
-        if sources:
-            pipeline_context = PipelineV2(
-                settings,
-                Storage(settings.db_path),
-                sources,
-            )
-        else:
-            pipeline_context = Pipeline(settings)
+        pipeline_context = Pipeline(
+            settings,
+            Storage(settings.db_path),
+            sources,
+        )
         async with pipeline_context as pipeline, TelegramClient(settings) as telegram:
 
             async def delivery(draft) -> DeliveryReceipt:
@@ -117,15 +121,19 @@ async def run_once(
     finally:
         lock.release()
 
+    if stats.alert_suppressed:
+        return JobResult(status="ok", stats=stats)
+    # A selected batch is never silent, including a pure-noise round: the
+    # pipeline delivers and commits it, so `committed` below reports ok.
     if stats.total == 0 and not stats.source_errors:
         return JobResult(status="ok", stats=stats)
-    if stats.acked:
+    if stats.committed:
         return JobResult(status="ok", stats=stats)
     if stats.delivered:
         return JobResult(
-            status="ack_failed",
+            status="commit_failed",
             stats=stats,
-            error=stats.ack_error or "ack_failed",
+            error=stats.commit_error or "commit_failed",
         )
     return JobResult(
         status="delivery_failed",
@@ -134,4 +142,4 @@ async def run_once(
     )
 
 
-__all__ = ["JobResult", "run_once"]
+__all__ = ["JobResult", "build_sources", "run_once"]

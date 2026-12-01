@@ -9,6 +9,8 @@ import time
 from pathlib import Path
 from typing import Iterable
 
+from mailbrief.sources.base import EmailItem
+
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 LONG_BODY = "LONG_START_" + ("x" * 3990) + "_LONG_END"
 
@@ -28,6 +30,36 @@ def load_fixture_rows() -> list[dict]:
         if row.get("body_text") == "__LONG_BODY__":
             row["body_text"] = LONG_BODY
     return rows
+
+
+def load_fixture_items() -> list[EmailItem]:
+    """Convert the JSON fixture rows into pull-source EmailItems."""
+    items: list[EmailItem] = []
+    for row in load_fixture_rows():
+        to_addr = row.get("to_addr")
+        names = row.get("attachment_names") or ()
+        if isinstance(names, str):
+            try:
+                names = json.loads(names)
+            except ValueError:
+                names = ()
+        items.append(
+            EmailItem(
+                account=row["source_account"],
+                message_id=row["message_id"],
+                from_addr=row["from_addr"],
+                from_name=row.get("from_name"),
+                to_addrs=(to_addr,) if to_addr else (),
+                subject=row.get("subject"),
+                received_at=int(row["received_at"]),
+                body_text=row.get("body_text") or "",
+                body_format=row.get("body_format") or "text",
+                has_attachments=bool(row.get("has_attachments")),
+                attachment_names=tuple(names),
+                is_truncated=bool(row.get("is_truncated")),
+            )
+        )
+    return items
 
 
 def fixture_secret_values(rows: list[dict]) -> list[str]:

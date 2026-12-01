@@ -8,13 +8,7 @@ deploy/.env
 *.pem
 *.key
 
-# Wrangler local state
-.wrangler/
-node_modules/
-cloudflare/.wrangler.deploy.toml
-
 # VPS runtime state
-imap_cursor.json
 *.log
 
 # v2 local state (metadata only; never commit)

@@ -4,7 +4,7 @@ PRD §3.2 F2.4:
 - every dynamic value is escaped by the renderer with `html.escape`; this
   module sends `parse_mode="HTML"` and never uses Markdown;
 - chunks are sent sequentially; a delivery only succeeds after every chunk
-  has returned 200 (the pipeline performs `/ack` only then);
+  has returned 200 (the pipeline commits to local SQLite only then);
 - if a chunk is rejected with HTTP 400, the tags are stripped from that exact
   chunk and it is resent once without `parse_mode`; any second failure aborts
   the delivery;
@@ -33,7 +33,7 @@ _TAG_RE = re.compile(r"<[^>]+>")
 
 
 class TelegramError(RuntimeError):
-    """A delivery step failed. `reason` is safe to log and to ack as an error."""
+    """A delivery step failed. `reason` is safe to log and to report as an error."""
 
     def __init__(self, reason: str, *, status: int | None = None):
         super().__init__(reason)

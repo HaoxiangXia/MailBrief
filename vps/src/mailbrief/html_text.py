@@ -2,7 +2,7 @@
 
 Links are never rendered as URLs: only anchor text is extracted, so `href`
 query strings (tracking tokens, signatures) cannot reach the LLM. The function
-operates on the Worker's already-truncated HTML (<=64KB).
+operates on source-truncated HTML (<=64KB).
 """
 
 from __future__ import annotations
@@ -137,7 +137,7 @@ def html_to_text(raw: str | None) -> str:
 
 
 def plain_text(raw: str | None) -> str:
-    """Normalize a Worker `body_format=text` body and remove quoted history."""
+    """Normalize a `body_format=text` email body and remove quoted history."""
     if not raw:
         return ""
     return strip_quoted_history(normalize_text(raw))

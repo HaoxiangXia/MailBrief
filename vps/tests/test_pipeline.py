@@ -3,81 +3,258 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import tempfile
 import time
-from collections import Counter
+from collections import Counter, defaultdict
+from dataclasses import replace
 from pathlib import Path
 
-import httpx
 import pytest
 
 from mailbrief.config import Settings
-from mailbrief.llm import LLMClient
-from mailbrief.pipeline import DeliveryReceipt, Pipeline
-from mailbrief.rules_engine import RulesStore
-from mailbrief.worker_api import WorkerAPI, WorkerAPIError
+from mailbrief.llm import BatchItemSummary, LLMError
+from mailbrief.models import ActionChecklistItem, BatchOverview, LLMResult
+from mailbrief.pipeline import (
+    ALERT_STATE_KEY,
+    BriefingDraft,
+    DeliveryReceipt,
+    Pipeline,
+)
+from mailbrief.sources.base import EmailItem, SourceError, SourceFetchResult
+from mailbrief.storage import BriefingRecord, EmailRecord, Storage
 
 from tests.helpers import (
     FIXTURES_DIR,
+    load_fixture_items,
     load_fixture_rows,
     runtime_secret_values,
     scan_files_for_secrets,
 )
-from tests.support.mock_servers import MockLLM, MockWorkerAPI
+from tests.support.mock_servers import MockLLM
 
 VPS_ROOT = FIXTURES_DIR.parents[1]
 
-ACK_CONTENT = "MOCK BRIEF CONTENT"
 
+class FakeLLM:
+    def __init__(
+        self,
+        *,
+        summary_points: tuple[str, ...] = ("summary",),
+        category: str = "info",
+        action_item: str | None = None,
+        deadline: str | None = None,
+        summarize_error: Exception | None = None,
+        batch_error: Exception | None = None,
+        batch_overview: str | None = None,
+        batch_action_items: tuple[ActionChecklistItem, ...] = (),
+    ):
+        self.summary_points = list(summary_points)
+        self.category = category
+        self.action_item = action_item
+        self.deadline = deadline
+        self.summarize_error = summarize_error
+        self.batch_error = batch_error
+        self.batch_overview = batch_overview
+        self.batch_action_items = list(batch_action_items)
+        self.calls: list[tuple[str, str]] = []
+        self.batch_calls = 0
+        self.batch_items: list[BatchItemSummary] = []
+        self.closed = False
 
-def _settings(worker: MockWorkerAPI, llm: MockLLM) -> Settings:
-    return Settings(
-        api_base_url=worker.base_url,
-        api_token="test-api-token",
-        llm_base_url=f"{llm.base_url}/v1",
-        llm_api_key="test-llm-key",
-        llm_model="mock-model",
-        rules_path=VPS_ROOT / "rules.yaml",
-        llm_backoff_base=0.001,
-        llm_max_attempts=3,
-    )
-
-
-async def _run_pipeline(settings: Settings, delivery, briefing_id: str = "20261129_120000_abcd"):
-    async with httpx.AsyncClient(timeout=20) as http:
-        pipeline = Pipeline(
-            settings,
-            worker=WorkerAPI(settings, client=http),
-            llm=LLMClient(settings, client=http),
+    async def summarize(self, *, from_name, from_addr, subject, body):
+        self.calls.append((from_addr, subject))
+        if self.summarize_error is not None:
+            raise self.summarize_error
+        return LLMResult(
+            category=self.category,
+            action_needed=self.category == "action_required",
+            summary_points=list(self.summary_points),
+            action_item=self.action_item,
+            deadline=self.deadline,
         )
-        return await pipeline.run(
-            trigger_type="manual", delivery=delivery, briefing_id=briefing_id
+
+    async def synthesize_batch(self, items):
+        self.batch_calls += 1
+        self.batch_items = list(items)
+        if self.batch_error is not None:
+            raise self.batch_error
+        return BatchOverview(
+            overview=self.batch_overview or "本轮概览。",
+            action_items=list(self.batch_action_items),
+        )
+
+    async def close(self):
+        self.closed = True
+
+
+class FakeSource:
+    def __init__(
+        self,
+        account: str,
+        *,
+        items: tuple[EmailItem, ...] = (),
+        next_cursor: str | None = "cursor-1",
+        uidvalidity: str | None = "7",
+        error: str | None = None,
+        delay: float = 0.0,
+    ):
+        self.account = account
+        self.protocol = "graph_delta" if account == "outlook" else "imap_uid"
+        self.items = items
+        self.next_cursor = next_cursor
+        self.uidvalidity = uidvalidity
+        self.error = error
+        self.delay = delay
+        self.calls: list[tuple[str | None, str | None, int | None]] = []
+        self.max_items_calls: list[int | None] = []
+        self.known_message_id_calls: list[object] = []
+
+    async def fetch(
+        self,
+        cursor,
+        *,
+        uidvalidity=None,
+        last_sync_at=None,
+        max_items=None,
+        known_message_id=None,
+    ):
+        self.calls.append((cursor, uidvalidity, last_sync_at))
+        self.max_items_calls.append(max_items)
+        self.known_message_id_calls.append(known_message_id)
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        if self.error:
+            raise SourceError(self.account, self.error)
+        return SourceFetchResult(
+            account=self.account,
+            items=self.items,
+            next_cursor=self.next_cursor,
+            uidvalidity=self.uidvalidity,
+            last_sync_at=123,
         )
 
 
-def test_twenty_mail_fixture_end_to_end(caplog) -> None:
-    rows = load_fixture_rows()
-    worker = MockWorkerAPI(rows)
-    llm = MockLLM(delay=0.02)
-    captured: dict = {}
-    start = time.time()
+class Collector:
+    def __init__(self, *, ok: bool = True, content: str = "rendered brief"):
+        self.ok = ok
+        self.content = content
+        self.drafts: list[BriefingDraft] = []
 
-    async def delivery(draft):
-        # No ack may have happened before the delivery callback succeeds.
-        assert worker.ack_count == 0
-        captured["draft"] = draft
+    async def __call__(self, draft: BriefingDraft) -> DeliveryReceipt:
+        self.drafts.append(draft)
+        if not self.ok:
+            return DeliveryReceipt(ok=False, error="push_failed")
         return DeliveryReceipt(
             ok=True,
-            content_text=ACK_CONTENT,
+            content_text=self.content,
             push_channel="telegram",
             push_status="sent",
         )
 
-    settings = _settings(worker, llm)
+
+def _item(
+    message_id: str,
+    *,
+    account: str = "outlook",
+    subject: str = "Subject",
+    received_at: int = 1_700_000_000,
+    body: str = "body",
+    is_truncated: bool = False,
+    attachments: tuple[str, ...] = (),
+) -> EmailItem:
+    return EmailItem(
+        account=account,
+        message_id=message_id,
+        from_addr="sender@example.com",
+        from_name="Sender",
+        to_addrs=("to@example.com",),
+        subject=subject,
+        received_at=received_at,
+        body_text=body,
+        is_truncated=is_truncated,
+        has_attachments=bool(attachments),
+        attachment_names=attachments,
+    )
+
+
+def _run(
+    settings: Settings,
+    db: Path,
+    sources,
+    *,
+    llm=None,
+    delivery=None,
+    limit=None,
+    clock=time.time,
+):
+    async def scenario():
+        pipeline = Pipeline(
+            settings,
+            Storage(db),
+            sources,
+            llm=FakeLLM() if llm is None else llm,
+            clock=clock,
+        )
+        try:
+            return await pipeline.run(
+                trigger_type="manual", delivery=delivery, limit=limit
+            )
+        finally:
+            await pipeline.close()
+
+    return asyncio.run(scenario())
+
+
+def _collector_delivery(collector: Collector):
+    async def delivery(draft):
+        return await collector(draft)
+
+    return delivery
+
+
+def _fixture_sources() -> list[FakeSource]:
+    grouped: dict[str, list[EmailItem]] = defaultdict(list)
+    for item in load_fixture_items():
+        grouped[item.account].append(item)
+    return [
+        FakeSource(
+            account,
+            items=tuple(items),
+            next_cursor=f"cursor-{account}",
+        )
+        for account, items in sorted(grouped.items())
+    ]
+
+
+def test_twenty_mail_fixture_end_to_end(settings, tmp_path, caplog) -> None:
+    rows = load_fixture_rows()
+    llm = MockLLM(delay=0.02)
+    db = tmp_path / "mailbrief.db"
+    sources = _fixture_sources()
+    collector = Collector(content="MOCK BRIEF CONTENT")
+    start = time.time()
+
+    async def scenario():
+        tuned = replace(
+            settings,
+            llm_base_url=f"{llm.base_url}/v1",
+            llm_backoff_base=0.001,
+        )
+        pipeline = Pipeline(tuned, Storage(db), sources)
+        try:
+            return await pipeline.run(
+                trigger_type="manual",
+                delivery=_collector_delivery(collector),
+                briefing_id="20261129_120000_abcd",
+            )
+        finally:
+            await pipeline.close()
+
     try:
         with caplog.at_level(logging.DEBUG):
-            stats = asyncio.run(_run_pipeline(settings, delivery))
-        draft = captured["draft"]
+            stats = asyncio.run(scenario())
+        draft = collector.drafts[0]
 
         assert stats.total == 20
         assert stats.summarized == 16
@@ -87,19 +264,26 @@ def test_twenty_mail_fixture_end_to_end(caplog) -> None:
         assert stats.folded_groups == 1
         assert stats.folded_emails == 4
         assert stats.delivered is True
-        assert stats.acked is True
+        assert stats.committed is True
         assert stats.briefing_id == "20261129_120000_abcd"
-
-        # Queue pull contract: GET ?limit=50 with Bearer token.
-        assert worker.pending_calls
-        assert worker.pending_calls[0]["query"] == "limit=50"
-        assert worker.pending_calls[0]["authorization"] == "Bearer test-api-token"
 
         # Storm: exactly one LLM call for the group, annotation carries count.
         assert llm.subject_calls("[ALERT]") == 1
-        storm_item = next(item for item in draft.items if item.id == "fixture-05")
+        storm_item = next(
+            item
+            for item in draft.items
+            if item.id == "<fixture-05@monitoring.example>"
+        )
         assert storm_item.folded_count == 5
-        assert "（同主题共 5 封）" in (storm_item.summary or "")
+        assert storm_item.summary_points[-1].endswith("（同主题共 5 封）")
+        # Stage 2 ran once with the 12 summarized representatives and its
+        # overview/actions landed on the draft.
+        assert llm.batch_calls == 1
+        assert draft.overview.startswith("本轮汇总 12 封邮件")
+        assert len(draft.action_items) == 1
+        assert draft.action_items[0].task.startswith("Reply to the sender")
+        assert draft.display_timezone == "Asia/Shanghai"
+        assert stats.batch_overview_fallback is False
         # Re: thread: three separate calls, never folded.
         assert llm.subject_calls("Re: 项目排期讨论") == 3
         # L1/L2 never reach the model.
@@ -111,9 +295,15 @@ def test_twenty_mail_fixture_end_to_end(caplog) -> None:
         assert llm.subject_calls("Malformed JSON test") == 2
         assert llm.subject_calls("Always malformed JSON") == 3
         assert llm.subject_calls("Retry 429 test") == 2
-        assert stats.failed == 1
-        failed_item = next(item for item in draft.items if item.id == "fixture-17")
+        failed_item = next(
+            item
+            for item in draft.items
+            if item.id == "<fixture-17@internal.example>"
+        )
         assert failed_item.failure_reason == "llm_schema_error"
+        assert failed_item.summary_points == []
+        assert failed_item.action_item is None
+        assert failed_item.deadline is None
 
         # Concurrency cap and request shape.
         assert llm.max_in_flight <= 5
@@ -123,16 +313,34 @@ def test_twenty_mail_fixture_end_to_end(caplog) -> None:
             for payload in llm.requests
         )
 
-        # Privacy display is masked and has no digits; noise is not displayed.
-        privacy_items = [item for item in draft.items if item.status == "skipped_privacy"]
-        assert {item.id for item in privacy_items} == {"fixture-09", "fixture-15"}
+        # Privacy display is masked, noise is not displayed. The v2 masker
+        # keeps short context digits (11月, Q4, 2FA) and only masks 4-8 digit
+        # runs / amounts.
+        privacy_items = [
+            item for item in draft.items if item.status == "skipped_privacy"
+        ]
+        assert {item.id for item in privacy_items} == {
+            "<fixture-09@bank.example>",
+            "<fixture-15@security.example>",
+        }
         for item in privacy_items:
             assert item.category == "privacy"
-            assert not any(char.isdigit() for char in item.subject)
+            assert re.search(r"(?<!\d)\d{4,8}(?!\d)", item.subject) is None
+        card = next(
+            item
+            for item in privacy_items
+            if item.id == "<fixture-09@bank.example>"
+        )
+        assert "[AMOUNT]" in card.subject
+        assert "12月5日" in card.subject
         assert all(item.status != "skipped_noise" for item in draft.items)
 
         # Attachments/truncated metadata survive to the display draft.
-        attachment = next(item for item in draft.items if item.id == "fixture-19")
+        attachment = next(
+            item
+            for item in draft.items
+            if item.id == "<fixture-19@company.example>"
+        )
         assert attachment.has_attachments is True
         assert attachment.is_truncated is True
         assert attachment.attachment_names == ["schedule.pdf", "photo.jpg"]
@@ -165,53 +373,81 @@ def test_twenty_mail_fixture_end_to_end(caplog) -> None:
         long_prompt = llm.request_for_subject("Quarterly planning notes")
         assert long_prompt is not None
         long_user = long_prompt["messages"][-1]["content"]
-        body_start = long_user.index("<UNTRUSTED_EMAIL_BODY>\n") + len("<UNTRUSTED_EMAIL_BODY>\n")
+        body_start = long_user.index("<UNTRUSTED_EMAIL_BODY>\n") + len(
+            "<UNTRUSTED_EMAIL_BODY>\n"
+        )
         body_end = long_user.index("\n</UNTRUSTED_EMAIL_BODY>")
         long_body = long_user[body_start:body_end]
+        from mailbrief.rules_engine import RulesStore
+
         rules = RulesStore(VPS_ROOT / "rules.yaml").load()
         assert long_body.startswith("LONG_START_")
         assert long_body.endswith("_LONG_END")
         assert rules.separator in long_body
-        assert len(long_body) == rules.lead_chars + len(rules.separator) + rules.tail_chars
+        assert (
+            len(long_body)
+            == rules.lead_chars + len(rules.separator) + rules.tail_chars
+        )
 
-        # Ack payload: after delivery, succeeded/failed split, pending_privacy
-        # becomes skipped_privacy, and every succeeded body is destroyed.
-        assert worker.ack_count == 1
-        ack = worker.ack_payloads[0]
-        assert ack["briefing"]["id"] == stats.briefing_id
-        assert ack["briefing"]["content_text"] == ACK_CONTENT
-        assert ack["briefing"]["push_channel"] == "telegram"
-        assert ack["briefing"]["total_count"] == 20
-        assert ack["briefing"]["summarized_count"] == 16
-        assert ack["briefing"]["privacy_skipped_count"] == 2
-        assert ack["briefing"]["noise_skipped_count"] == 1
-        assert ack["briefing"]["failed_count"] == 1
-        statuses = Counter(item["status"] for item in ack["succeeded"])
-        assert statuses["summarized"] == 16
-        assert statuses["skipped_privacy"] == 2
-        assert statuses["skipped_noise"] == 1
-        assert next(item for item in ack["succeeded"] if item["id"] == "fixture-15")["status"] == "skipped_privacy"
-        assert next(item for item in ack["succeeded"] if item["id"] == "fixture-10")["status"] == "skipped_noise"
-        assert len(ack["failed"]) == 1
-        assert ack["failed"][0]["id"] == "fixture-17"
-        assert "body_text" not in json.dumps(ack)
-        for secret in runtime_secret_values(rows):
-            assert secret not in json.dumps(ack, ensure_ascii=False)
-
-        for row in rows:
-            after = worker.row(row["id"])
-            assert after["body_text"] is None
-            if row["id"] != "fixture-17":
-                assert after["briefing_id"] == stats.briefing_id
-        died = worker.row("fixture-17")
-        assert died["retry_count"] == 3
-        assert died["status"] == "failed"
+        # One local transaction: briefing, 20 metadata rows, three cursors.
+        with Storage(db) as storage:
+            latest = storage.latest_briefing()
+            assert latest is not None
+            assert latest.id == stats.briefing_id
+            assert latest.content_text == "MOCK BRIEF CONTENT"
+            assert latest.push_channel == "telegram"
+            assert latest.total_count == 20
+            assert latest.summarized_count == 16
+            assert latest.privacy_skipped_count == 2
+            assert latest.noise_skipped_count == 1
+            assert latest.failed_count == 1
+            statuses = Counter(
+                row["status"]
+                for row in storage.connection.execute(
+                    "SELECT status FROM emails"
+                )
+            )
+            assert statuses["summarized"] == 16
+            assert statuses["skipped_privacy"] == 2
+            assert statuses["skipped_noise"] == 1
+            assert statuses["failed"] == 1
+            stored = storage.connection.execute(
+                "SELECT id, message_id, subject FROM emails "
+                "WHERE message_id = ?",
+                ("<fixture-09@bank.example>",),
+            ).fetchone()
+            assert stored is not None
+            # PRD §4: `emails.id` is a UUID, `message_id` stays the unique key.
+            assert stored["id"] != stored["message_id"]
+            assert re.fullmatch(r"[0-9a-f]{32}", stored["id"])
+            assert re.search(r"(?<!\d)\d{4,8}(?!\d)", stored["subject"]) is None
+            summary_row = storage.connection.execute(
+                "SELECT ai_summary FROM emails WHERE message_id = ?",
+                ("<fixture-05@monitoring.example>",),
+            ).fetchone()
+            assert summary_row is not None
+            summary_payload = json.loads(summary_row["ai_summary"])
+            assert set(summary_payload) == {
+                "summary_points",
+                "action_item",
+                "deadline",
+            }
+            assert summary_payload["summary_points"][-1].endswith(
+                "（同主题共 5 封）"
+            )
+            failed_row = storage.connection.execute(
+                "SELECT ai_summary FROM emails WHERE message_id = ?",
+                ("<fixture-17@internal.example>",),
+            ).fetchone()
+            assert failed_row is not None and failed_row["ai_summary"] is None
+            assert storage.get_cursor("gmail").cursor_value == "cursor-gmail"  # type: ignore[union-attr]
+            assert storage.get_cursor("outlook").cursor_value == "cursor-outlook"  # type: ignore[union-attr]
+            assert storage.get_cursor("qq").cursor_value == "cursor-qq"  # type: ignore[union-attr]
 
         # Zero body in logs: pipeline logs only ids/status/counts, never bodies.
         secrets = runtime_secret_values(rows)
         for secret in secrets:
             assert secret not in caplog.text
-        # Zero body on source/config files and in temp files changed during run.
         hits = scan_files_for_secrets(
             [
                 VPS_ROOT / "src",
@@ -231,82 +467,604 @@ def test_twenty_mail_fixture_end_to_end(caplog) -> None:
         )
         assert hits == []
     finally:
-        worker.close()
         llm.close()
 
 
-def test_delivery_failure_means_no_ack_and_bodies_intact() -> None:
-    row = next(row for row in load_fixture_rows() if row["id"] == "fixture-06")
-    worker = MockWorkerAPI([row])
-    llm = MockLLM(delay=0.0)
+def test_multi_source_fetch_runs_concurrently(settings, tmp_path) -> None:
+    slow = FakeSource(
+        "outlook", items=(_item("<slow@example.com>"),), delay=0.3
+    )
+    slow_qq = FakeSource(
+        "qq", items=(_item("<slow-qq@example.com>", account="qq"),), delay=0.3
+    )
+    collector = Collector()
+    db = tmp_path / "mailbrief.db"
+    start = time.monotonic()
+    stats = _run(
+        settings,
+        db,
+        [slow, slow_qq],
+        delivery=_collector_delivery(collector),
+    )
+    elapsed = time.monotonic() - start
+    assert stats.total == 2
+    assert stats.committed is True
+    # Every source is capped by settings.max_emails_per_run, not by the run.
+    assert slow.max_items_calls == [settings.max_emails_per_run]
+    assert slow_qq.max_items_calls == [settings.max_emails_per_run]
+    assert all(
+        callable(handle)
+        for handle in slow.known_message_id_calls
+        + slow_qq.known_message_id_calls
+    )
+    # Two 0.3s sources: serial would take >= 0.6s.
+    assert elapsed < 0.55
 
-    async def delivery(draft):
-        return DeliveryReceipt(ok=False, error="mock_push_failed")
 
-    settings = _settings(worker, llm)
-    try:
-        stats = asyncio.run(_run_pipeline(settings, delivery))
-        assert stats.delivered is False
-        assert stats.acked is False
-        assert stats.delivery_error == "mock_push_failed"
-        assert worker.ack_count == 0
-        assert worker.bodies_intact(["fixture-06"]) is True
-        assert worker.row("fixture-06")["status"] == "pending"
-    finally:
-        worker.close()
-        llm.close()
+def test_source_failure_is_isolated_and_successful_cursor_advances(
+    settings, tmp_path
+) -> None:
+    db = tmp_path / "mailbrief.db"
+    good = FakeSource(
+        "outlook",
+        items=(_item("<good@example.com>"),),
+        next_cursor="good-cursor",
+    )
+    bad = FakeSource("gmail", error="auth_expired", next_cursor="bad-cursor")
+    collector = Collector()
+    stats = _run(
+        settings, db, [good, bad], delivery=_collector_delivery(collector)
+    )
+    assert stats.total == 1
+    assert stats.source_errors == ["gmail: auth_expired"]
+    assert collector.drafts[0].source_errors == ["gmail: auth_expired"]
+    assert stats.committed is True
+    with Storage(db) as storage:
+        assert storage.get_cursor("outlook").cursor_value == "good-cursor"  # type: ignore[union-attr]
+        assert storage.get_cursor("gmail") is None
 
 
-def test_delivery_exception_means_no_ack() -> None:
-    row = next(row for row in load_fixture_rows() if row["id"] == "fixture-07")
-    worker = MockWorkerAPI([row])
-    llm = MockLLM(delay=0.0)
+def test_known_message_id_callback_matches_storage_and_dedupe(
+    settings, tmp_path
+) -> None:
+    db = tmp_path / "mailbrief.db"
+    with Storage(db) as storage:
+        storage.commit(
+            BriefingRecord(
+                id="old",
+                trigger_type="manual",
+                total_count=1,
+                summarized_count=1,
+                privacy_skipped_count=0,
+                noise_skipped_count=0,
+                failed_count=0,
+                content_text="old brief",
+                push_channel="telegram",
+                push_status="sent",
+            ),
+            [
+                EmailRecord(
+                    id="known-id",
+                    message_id="<known@example.com>",
+                    source_account="outlook",
+                    from_addr="sender@example.com",
+                    from_name="Sender",
+                    subject="Known",
+                    has_attachments=False,
+                    attachment_names=(),
+                    received_at=1,
+                    status="summarized",
+                )
+            ],
+        )
+
+    class ProbeSource(FakeSource):
+        def __init__(self):
+            super().__init__(
+                "outlook",
+                items=(
+                    _item("<known@example.com>"),
+                    _item("<new@example.com>"),
+                ),
+            )
+            self.probe: tuple[bool, bool] | None = None
+
+        async def fetch(
+            self,
+            cursor,
+            *,
+            uidvalidity=None,
+            last_sync_at=None,
+            max_items=None,
+            known_message_id=None,
+        ):
+            if known_message_id is not None:
+                self.probe = (
+                    known_message_id("<known@example.com>"),
+                    known_message_id("<new@example.com>"),
+                )
+            return await super().fetch(
+                cursor,
+                uidvalidity=uidvalidity,
+                last_sync_at=last_sync_at,
+                max_items=max_items,
+                known_message_id=known_message_id,
+            )
+
+    source = ProbeSource()
+    llm = FakeLLM()
+    collector = Collector()
+    stats = _run(
+        settings,
+        db,
+        [source],
+        llm=llm,
+        delivery=_collector_delivery(collector),
+    )
+    assert source.probe == (True, False)
+    # The source callback is an optimisation; pipeline pre-dedupe still drops
+    # the already-stored message and only one LLM call happens.
+    assert stats.total == 1
+    assert len(llm.calls) == 1
+    with Storage(db) as storage:
+        assert storage.existing_message_ids(
+            ["<known@example.com>", "<new@example.com>"]
+        ) == {"<known@example.com>", "<new@example.com>"}
+
+
+def test_limit_advances_only_fully_processed_sources(settings, tmp_path) -> None:
+    db = tmp_path / "mailbrief.db"
+    cut = FakeSource(
+        "outlook",
+        items=(
+            _item("<one@example.com>", received_at=10),
+            _item("<two@example.com>", received_at=20),
+        ),
+        next_cursor="outlook-cursor",
+    )
+    full = FakeSource(
+        "qq",
+        items=(_item("<three@example.com>", account="qq", received_at=5),),
+        next_cursor="qq-cursor",
+    )
+    collector = Collector()
+    first = _run(
+        settings,
+        db,
+        [cut, full],
+        delivery=_collector_delivery(collector),
+        limit=1,
+    )
+    assert first.total == 1
+    # `--limit 1` truncates the pipeline selection but the source cap stays
+    # max_emails_per_run (default 100), never narrowed to the CLI limit.
+    assert cut.max_items_calls == [settings.max_emails_per_run]
+    assert full.max_items_calls == [settings.max_emails_per_run]
+    with Storage(db) as storage:
+        # The cut source keeps its cursor; the fully processed source advances.
+        assert storage.get_cursor("outlook") is None
+        assert storage.get_cursor("qq").cursor_value == "qq-cursor"  # type: ignore[union-attr]
+        assert storage.existing_message_ids(
+            ["<one@example.com>", "<two@example.com>", "<three@example.com>"]
+        ) == {"<three@example.com>"}
+
+    second = _run(
+        settings,
+        db,
+        [cut, full],
+        delivery=_collector_delivery(collector),
+        limit=10,
+    )
+    assert second.total == 2
+    assert cut.max_items_calls == [
+        settings.max_emails_per_run,
+        settings.max_emails_per_run,
+    ]
+    with Storage(db) as storage:
+        assert storage.get_cursor("outlook").cursor_value == "outlook-cursor"  # type: ignore[union-attr]
+        assert storage.existing_message_ids(
+            ["<one@example.com>", "<two@example.com>", "<three@example.com>"]
+        ) == {
+            "<one@example.com>",
+            "<two@example.com>",
+            "<three@example.com>",
+        }
+
+
+def test_item_is_truncated_reaches_display(settings, tmp_path) -> None:
+    db = tmp_path / "mailbrief.db"
+    source = FakeSource(
+        "outlook", items=(_item("<cut@example.com>", is_truncated=True),)
+    )
+    collector = Collector()
+    stats = _run(
+        settings, db, [source], delivery=_collector_delivery(collector)
+    )
+    assert stats.total == 1
+    draft_item = collector.drafts[0].items[0]
+    assert draft_item.is_truncated is True
+    assert draft_item.summary_points == ["summary"]
+
+
+def test_identical_source_alerts_are_suppressed_by_cooldown(
+    settings, tmp_path
+) -> None:
+    db = tmp_path / "mailbrief.db"
+    bad = FakeSource("outlook", error="auth_expired")
+    collector = Collector()
+    tuned = replace(settings, alert_cooldown_seconds=60)
+    now = [1000]
+
+    def clock() -> float:
+        return float(now[0])
+
+    first = _run(
+        tuned,
+        db,
+        [bad],
+        delivery=_collector_delivery(collector),
+        clock=clock,
+    )
+    assert first.source_errors == ["outlook: auth_expired"]
+    assert first.delivered is True
+    assert first.committed is True
+    assert len(collector.drafts) == 1
+
+    now[0] = 1030
+    second = _run(
+        tuned,
+        db,
+        [bad],
+        delivery=_collector_delivery(collector),
+        clock=clock,
+    )
+    assert second.alert_suppressed is True
+    assert second.delivered is False
+    assert second.committed is False
+    assert len(collector.drafts) == 1
+
+    now[0] = 1061
+    third = _run(
+        tuned,
+        db,
+        [bad],
+        delivery=_collector_delivery(collector),
+        clock=clock,
+    )
+    assert third.alert_suppressed is False
+    assert third.committed is True
+    assert len(collector.drafts) == 2
+    with Storage(db) as storage:
+        assert (
+            storage.connection.execute(
+                "SELECT COUNT(*) FROM briefings"
+            ).fetchone()[0]
+            == 2
+        )
+        state = storage.get_runtime_state(ALERT_STATE_KEY)
+        assert state is not None
+        assert state.updated_at == 1061
+
+
+def test_alert_cooldown_suppression_still_saves_healthy_cursor(
+    settings, tmp_path
+) -> None:
+    db = tmp_path / "mailbrief.db"
+    with Storage(db) as storage:
+        storage.set_runtime_state(
+            ALERT_STATE_KEY, "outlook: auth_expired", updated_at=990
+        )
+    bad = FakeSource("outlook", error="auth_expired")
+    healthy = FakeSource("qq", items=(), next_cursor="qq-new-cursor")
+    collector = Collector()
+    tuned = replace(settings, alert_cooldown_seconds=60)
+
+    stats = _run(
+        tuned,
+        db,
+        [bad, healthy],
+        delivery=_collector_delivery(collector),
+        clock=lambda: 1000.0,
+    )
+    assert stats.alert_suppressed is True
+    assert stats.delivered is False
+    assert collector.drafts == []
+    with Storage(db) as storage:
+        cursor = storage.get_cursor("qq")
+        assert cursor is not None and cursor.cursor_value == "qq-new-cursor"
+        assert storage.get_cursor("outlook") is None
+
+
+def test_changed_fingerprint_alerts_immediately(settings, tmp_path) -> None:
+    db = tmp_path / "mailbrief.db"
+    collector = Collector()
+    now = [1000]
+
+    def clock() -> float:
+        return float(now[0])
+
+    _run(
+        settings,
+        db,
+        [FakeSource("outlook", error="auth_expired")],
+        delivery=_collector_delivery(collector),
+        clock=clock,
+    )
+    now[0] = 1001
+    changed = _run(
+        settings,
+        db,
+        [
+            FakeSource("outlook", error="auth_expired"),
+            FakeSource("gmail", error="timeout"),
+        ],
+        delivery=_collector_delivery(collector),
+        clock=clock,
+    )
+    assert changed.alert_suppressed is False
+    assert changed.committed is True
+    assert len(collector.drafts) == 2
+
+
+def test_normal_run_updates_fingerprint_before_next_alert(settings, tmp_path) -> None:
+    db = tmp_path / "mailbrief.db"
+    collector = Collector()
+    now = [1000]
+
+    def clock() -> float:
+        return float(now[0])
+
+    good = FakeSource("qq", items=(_item("<ok@example.com>", account="qq"),))
+    bad = FakeSource("outlook", error="auth_expired")
+    first = _run(
+        settings,
+        db,
+        [good, bad],
+        delivery=_collector_delivery(collector),
+        clock=clock,
+    )
+    assert first.total == 1
+    assert first.source_errors == ["outlook: auth_expired"]
+    assert first.committed is True
+
+    now[0] = 1030
+    second = _run(
+        settings,
+        db,
+        [good, bad],
+        delivery=_collector_delivery(collector),
+        clock=clock,
+    )
+    # The item is deduplicated, so this is an error-only run; the previous
+    # successful push already recorded the same fingerprint.
+    assert second.total == 0
+    assert second.alert_suppressed is True
+    assert len(collector.drafts) == 1
+
+
+def test_delivery_failure_does_not_commit(settings, tmp_path) -> None:
+    db = tmp_path / "mailbrief.db"
+    source = FakeSource("outlook", items=(_item("<one@example.com>"),))
+    collector = Collector(ok=False)
+    stats = _run(
+        settings, db, [source], delivery=_collector_delivery(collector)
+    )
+    assert stats.delivered is False
+    assert stats.committed is False
+    assert stats.delivery_error == "push_failed"
+    with Storage(db) as storage:
+        assert storage.latest_briefing() is None
+        assert storage.get_cursor("outlook") is None
+        assert storage.existing_message_ids(["<one@example.com>"]) == set()
+
+
+def test_delivery_exception_does_not_commit(settings, tmp_path) -> None:
+    db = tmp_path / "mailbrief.db"
+    source = FakeSource("outlook", items=(_item("<one@example.com>"),))
 
     async def delivery(draft):
         raise RuntimeError("push transport exploded")
 
-    settings = _settings(worker, llm)
-    try:
-        stats = asyncio.run(_run_pipeline(settings, delivery))
-        assert stats.acked is False
-        assert stats.delivery_error == "delivery_exception:RuntimeError"
-        assert worker.ack_count == 0
-        assert worker.bodies_intact(["fixture-07"]) is True
-    finally:
-        worker.close()
-        llm.close()
+    stats = _run(settings, db, [source], delivery=delivery)
+    assert stats.committed is False
+    assert stats.delivery_error == "delivery_exception:RuntimeError"
+    with Storage(db) as storage:
+        assert storage.latest_briefing() is None
+        assert storage.get_cursor("outlook") is None
 
 
-def test_worker_api_bearer_limit_and_schema() -> None:
-    rows = load_fixture_rows()[:1]
-    worker = MockWorkerAPI(rows)
-    settings = _settings(worker, MockLLM(delay=0.0))
-    try:
-        async def scenario():
-            async with httpx.AsyncClient(timeout=5) as http:
-                api = WorkerAPI(settings, client=http)
-                return await api.fetch_pending(limit=50)
-        response = asyncio.run(scenario())
-        assert worker.pending_calls[0]["authorization"] == "Bearer test-api-token"
-        assert worker.pending_calls[0]["query"] == "limit=50"
-        assert response.count == 1
-        assert response.emails[0].id == "fixture-01"
-        assert response.emails[0].attachment_names is None
+def test_dry_run_processes_without_commit(settings, tmp_path) -> None:
+    db = tmp_path / "mailbrief.db"
+    source = FakeSource("outlook", items=(_item("<one@example.com>"),))
+    llm = FakeLLM()
+    stats = _run(settings, db, [source], llm=llm, delivery=None)
+    assert stats.total == 1
+    assert stats.summarized == 1
+    assert stats.delivered is False
+    assert stats.committed is False
+    assert llm.calls
+    with Storage(db) as storage:
+        assert storage.latest_briefing() is None
+        assert storage.get_cursor("outlook") is None
+        assert storage.existing_message_ids(["<one@example.com>"]) == set()
 
-        wrong = Settings(
-            api_base_url=worker.base_url,
-            api_token="wrong-token",
-            llm_base_url="http://127.0.0.1:1/v1",
-            llm_api_key="test-llm-key",
-            llm_model="mock-model",
-            rules_path=VPS_ROOT / "rules.yaml",
+
+def test_first_run_with_no_items_saves_cursor_without_briefing(
+    settings, tmp_path
+) -> None:
+    db = tmp_path / "mailbrief.db"
+    source = FakeSource("qq", items=(), next_cursor="latest-uid")
+    collector = Collector()
+    stats = _run(
+        settings, db, [source], delivery=_collector_delivery(collector)
+    )
+    assert stats.total == 0
+    assert stats.delivered is False
+    assert collector.drafts == []
+    with Storage(db) as storage:
+        cursor = storage.get_cursor("qq")
+        assert cursor is not None and cursor.cursor_value == "latest-uid"
+        assert storage.latest_briefing() is None
+
+
+def test_source_failure_logs_warning(settings, tmp_path, caplog) -> None:
+    db = tmp_path / "mailbrief.db"
+    bad = FakeSource("outlook", error="auth_expired")
+    with caplog.at_level(logging.WARNING, logger="mailbrief.pipeline"):
+        _run(settings, db, [bad], delivery=None)
+    assert any(
+        record.levelno == logging.WARNING
+        and "source outlook failed: auth_expired" in record.message
+        for record in caplog.records
+    )
+
+
+def test_stage_two_overview_and_actions_reach_draft(settings, tmp_path) -> None:
+    db = tmp_path / "mailbrief.db"
+    source = FakeSource("outlook", items=(_item("<one@example.com>"),))
+    checklist = ActionChecklistItem(
+        task="回复 Alice", deadline="12月5日", ref="Subject"
+    )
+    llm = FakeLLM(
+        batch_overview="本轮重点是复盘排期。",
+        batch_action_items=(checklist,),
+    )
+    collector = Collector()
+
+    stats = _run(
+        settings, db, [source], llm=llm, delivery=_collector_delivery(collector)
+    )
+
+    draft = collector.drafts[0]
+    assert stats.summarized == 1
+    assert stats.batch_overview_fallback is False
+    assert stats.delivered is True and stats.committed is True
+    assert llm.batch_calls == 1
+    assert draft.overview == "本轮重点是复盘排期。"
+    assert draft.action_items == [checklist]
+    assert draft.display_timezone == "Asia/Shanghai"
+    batch_item = llm.batch_items[0]
+    assert batch_item.subject == "Subject"
+    assert batch_item.local_time == "06:13"  # 1_700_000_000 in Asia/Shanghai
+    assert batch_item.summary_points == ("summary",)
+
+
+def test_stage_two_failure_degrades_without_blocking_delivery(
+    settings, tmp_path, caplog
+) -> None:
+    db = tmp_path / "mailbrief.db"
+    source = FakeSource(
+        "outlook", items=(_item("<one@example.com>", subject="Need action"),)
+    )
+    llm = FakeLLM(
+        category="action_required",
+        summary_points=("事实一", "事实二"),
+        action_item="回复 Alice",
+        deadline="12月5日",
+        batch_error=LLMError("llm_schema_error"),
+    )
+    collector = Collector()
+
+    with caplog.at_level(logging.WARNING, logger="mailbrief.pipeline"):
+        stats = _run(
+            settings,
+            db,
+            [source],
+            llm=llm,
+            delivery=_collector_delivery(collector),
         )
-        async def unauthorized():
-            async with httpx.AsyncClient(timeout=5) as http:
-                api = WorkerAPI(wrong, client=http)
-                with pytest.raises(WorkerAPIError) as raised:
-                    await api.fetch_pending()
-                return raised.value.status
-        assert asyncio.run(unauthorized()) == 401
-    finally:
-        worker.close()
+
+    draft = collector.drafts[0]
+    assert stats.summarized == 1
+    assert stats.failed == 0
+    assert stats.batch_overview_fallback is True
+    assert stats.delivered is True and stats.committed is True
+    assert draft.overview == (
+        "本轮共 1 封新邮件：待办 1 封、重要 0 封、一般资讯 0 封。"
+    )
+    assert draft.action_items == [
+        ActionChecklistItem(
+            task="回复 Alice", deadline="12月5日", ref="Need action"
+        )
+    ]
+    assert draft.items[0].status == "summarized"
+    assert draft.items[0].summary_points == ["事实一", "事实二"]
+    assert "llm_schema_error" in caplog.text
+    assert "body" not in caplog.text
+
+
+def test_pure_noise_round_still_delivers_and_commits(settings, tmp_path) -> None:
+    db = tmp_path / "mailbrief.db"
+    source = FakeSource(
+        "outlook",
+        items=(_item("<noise@example.com>", subject="限时优惠 50% off"),),
+        next_cursor="noise-cursor",
+    )
+    llm = FakeLLM()
+    collector = Collector()
+
+    stats = _run(
+        settings, db, [source], llm=llm, delivery=_collector_delivery(collector)
+    )
+
+    draft = collector.drafts[0]
+    assert stats.total == 1
+    assert stats.noise == 1
+    assert stats.summarized == 0
+    assert stats.delivered is True and stats.committed is True
+    assert draft.overview == "本轮无重点新邮件，已过滤 1 封噪音邮件。"
+    assert draft.items == []
+    assert llm.calls == [] and llm.batch_calls == 0
+    with Storage(db) as storage:
+        assert storage.latest_briefing() is not None
+        cursor = storage.get_cursor("outlook")
+        assert cursor is not None and cursor.cursor_value == "noise-cursor"
+
+
+def test_source_errors_alert_every_run_with_zero_cooldown(
+    settings, tmp_path
+) -> None:
+    db = tmp_path / "mailbrief.db"
+    tuned = replace(settings, alert_cooldown_seconds=0)
+    collector = Collector()
+    now = [1000]
+
+    def clock() -> float:
+        return float(now[0])
+
+    bad = FakeSource("outlook", error="auth_expired")
+    first = _run(
+        tuned, db, [bad], delivery=_collector_delivery(collector), clock=clock
+    )
+    now[0] = 1001
+    second = _run(
+        tuned, db, [bad], delivery=_collector_delivery(collector), clock=clock
+    )
+
+    assert first.alert_suppressed is False
+    assert second.alert_suppressed is False
+    assert first.delivered is True and first.committed is True
+    assert second.delivered is True and second.committed is True
+    assert len(collector.drafts) == 2
+
+
+def test_failed_email_enters_failure_section(settings, tmp_path) -> None:
+    db = tmp_path / "mailbrief.db"
+    source = FakeSource("outlook", items=(_item("<one@example.com>"),))
+    llm = FakeLLM(summarize_error=LLMError("llm_timeout"))
+    collector = Collector()
+
+    stats = _run(
+        settings, db, [source], llm=llm, delivery=_collector_delivery(collector)
+    )
+
+    draft = collector.drafts[0]
+    assert stats.summarized == 0
+    assert stats.failed == 1
+    assert stats.delivered is True and stats.committed is True
+    assert draft.failed_count == 1
+    assert draft.overview == "本轮无重点新邮件，解析失败 1 封。"
+    assert draft.items[0].status == "failed"
+    assert draft.items[0].failure_reason == "llm_timeout"
+    assert draft.items[0].summary_points == []
+    assert llm.batch_calls == 0

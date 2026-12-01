@@ -23,24 +23,36 @@ class RuleLoadError(RuntimeError):
 class MatchRules:
     sender: tuple[re.Pattern[str], ...]
     domain: tuple[re.Pattern[str], ...]
+    subject_patterns: tuple[re.Pattern[str], ...]
+    body_patterns: tuple[re.Pattern[str], ...]
     subject_keywords: tuple[str, ...]
     body_keywords: tuple[str, ...]
 
-    def matches(self, from_addr: str, subject: str, body: str) -> bool:
+    def matched_reason(self, from_addr: str, subject: str, body: str) -> str | None:
         addr = (from_addr or "").casefold()
         domain = addr.rsplit("@", 1)[-1] if "@" in addr else ""
         if any(pattern.search(addr) for pattern in self.sender):
-            return True
+            return "sender"
         if domain and any(pattern.search(domain) for pattern in self.domain):
-            return True
-        haystacks = (subject or "").casefold(), (body or "").casefold()
+            return "domain"
+        subject_text = subject or ""
+        body_text = body or ""
+        if any(pattern.search(subject_text) for pattern in self.subject_patterns):
+            return "subject"
+        if any(pattern.search(body_text) for pattern in self.body_patterns):
+            return "body"
+        folded_subject = subject_text.casefold()
         for keyword in self.subject_keywords:
-            if keyword.casefold() in haystacks[0]:
-                return True
+            if keyword.casefold() in folded_subject:
+                return "subject"
+        folded_body = body_text.casefold()
         for keyword in self.body_keywords:
-            if keyword.casefold() in haystacks[1]:
-                return True
-        return False
+            if keyword.casefold() in folded_body:
+                return "body"
+        return None
+
+    def matches(self, from_addr: str, subject: str, body: str) -> bool:
+        return self.matched_reason(from_addr, subject, body) is not None
 
 
 @dataclass(frozen=True)
@@ -95,6 +107,10 @@ def _match_rules(block: Any, where: str) -> MatchRules:
     return MatchRules(
         sender=_patterns(block.get("sender_patterns") or (), f"{where}.sender_patterns"),
         domain=_patterns(block.get("domain_patterns") or (), f"{where}.domain_patterns"),
+        subject_patterns=_patterns(
+            block.get("subject_patterns") or (), f"{where}.subject_patterns"
+        ),
+        body_patterns=_patterns(block.get("body_patterns") or (), f"{where}.body_patterns"),
         subject_keywords=_keywords(block.get("subject_keywords") or (), f"{where}.subject_keywords"),
         body_keywords=_keywords(block.get("body_keywords") or (), f"{where}.body_keywords"),
     )
@@ -190,10 +206,20 @@ class RulesStore:
         return self.load()
 
 
+def classify_with_reason(
+    rules: Rules, from_addr: str, subject: str, body: str
+) -> tuple[str | None, str | None]:
+    """Return ('noise'|'privacy'|None, match_reason). L1 is evaluated before L2."""
+    noise_reason = rules.noise.matched_reason(from_addr, subject, body)
+    if noise_reason is not None:
+        return "noise", noise_reason
+    privacy_reason = rules.privacy.matched_reason(from_addr, subject, body)
+    if privacy_reason is not None:
+        return "privacy", privacy_reason
+    return None, None
+
+
 def classify(rules: Rules, from_addr: str, subject: str, body: str) -> str | None:
     """Return 'noise', 'privacy' or None. L1 is evaluated before L2."""
-    if rules.noise.matches(from_addr, subject, body):
-        return "noise"
-    if rules.privacy.matches(from_addr, subject, body):
-        return "privacy"
-    return None
+    label, _reason = classify_with_reason(rules, from_addr, subject, body)
+    return label

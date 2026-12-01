@@ -4,6 +4,7 @@ import json
 import sqlite3
 import stat
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,7 @@ from mailbrief.storage import (
     EmailRecord,
     Storage,
     SyncCursor,
+    serialize_ai_summary,
 )
 
 
@@ -85,7 +87,7 @@ def test_schema_is_wal_and_has_no_body_column(tmp_path: Path) -> None:
                 "SELECT name FROM sqlite_master WHERE type = 'table'"
             )
         }
-        assert {"sync_cursors", "emails", "briefings"} <= tables
+        assert {"sync_cursors", "emails", "briefings", "runtime_state"} <= tables
         indexes = {
             row[0]
             for row in conn.execute(
@@ -222,6 +224,36 @@ def test_commit_only_advances_cursors_supplied_by_callers(tmp_path: Path) -> Non
         storage.close()
 
 
+def test_has_message_id_is_single_row_and_handles_empty(tmp_path: Path) -> None:
+    storage = Storage(tmp_path / "mailbrief.db")
+    try:
+        email = _email("<known@example.com>")
+        storage.commit(_briefing(), [email])
+        assert storage.has_message_id("<known@example.com>") is True
+        assert storage.has_message_id("<missing@example.com>") is False
+        assert storage.has_message_id("") is False
+    finally:
+        storage.close()
+
+
+def test_runtime_state_upserts_value_and_timestamp(tmp_path: Path) -> None:
+    storage = Storage(tmp_path / "mailbrief.db")
+    try:
+        assert storage.get_runtime_state("fingerprint") is None
+        storage.set_runtime_state("fingerprint", "outlook: auth_expired", updated_at=10)
+        first = storage.get_runtime_state("fingerprint")
+        assert first is not None
+        assert first.value == "outlook: auth_expired"
+        assert first.updated_at == 10
+        storage.set_runtime_state("fingerprint", "qq: timeout", updated_at=20)
+        second = storage.get_runtime_state("fingerprint")
+        assert second is not None
+        assert second.value == "qq: timeout"
+        assert second.updated_at == 20
+    finally:
+        storage.close()
+
+
 def test_cursor_roundtrip_and_uidvalidity(tmp_path: Path) -> None:
     storage = Storage(tmp_path / "mailbrief.db")
     try:
@@ -237,5 +269,54 @@ def test_cursor_roundtrip_and_uidvalidity(tmp_path: Path) -> None:
         assert cursor.uidvalidity == "123"
         assert cursor.last_sync_at == 1_700_000_000
         assert cursor.updated_at > 0
+    finally:
+        storage.close()
+
+
+def test_serialize_ai_summary_is_compact_json_and_none_without_points() -> None:
+    assert serialize_ai_summary(None) is None
+    assert serialize_ai_summary([]) is None
+    assert serialize_ai_summary([""], None, None) is None
+
+    payload = serialize_ai_summary(
+        ["要点一", "要点二"], "回复邮件", "12月5日"
+    )
+    assert payload is not None
+    assert "\n" not in payload
+    assert "\\u" not in payload
+    assert json.loads(payload) == {
+        "summary_points": ["要点一", "要点二"],
+        "action_item": "回复邮件",
+        "deadline": "12月5日",
+    }
+
+
+def test_ai_summary_roundtrip_and_v2_plain_text_compatibility(
+    tmp_path: Path,
+) -> None:
+    storage = Storage(tmp_path / "mailbrief.db")
+    try:
+        payload = serialize_ai_summary(["事实"], None, None)
+        storage.commit(
+            _briefing(),
+            [
+                replace(_email("<json@example.com>"), ai_summary=payload),
+                _email("<legacy@example.com>"),
+            ],
+            [],
+        )
+        rows = {
+            row["message_id"]: row["ai_summary"]
+            for row in storage.connection.execute(
+                "SELECT message_id, ai_summary FROM emails"
+            )
+        }
+        assert json.loads(rows["<json@example.com>"]) == {
+            "summary_points": ["事实"],
+            "action_item": None,
+            "deadline": None,
+        }
+        # v2 rows stored plain text in the same TEXT column and stay readable.
+        assert rows["<legacy@example.com>"] == "summary"
     finally:
         storage.close()

@@ -59,6 +59,12 @@ CREATE TABLE IF NOT EXISTS briefings (
     push_status TEXT NOT NULL,
     created_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS runtime_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 """
 
 
@@ -112,6 +118,13 @@ class CommitResult:
     cursors_written: int
 
 
+@dataclass(frozen=True)
+class RuntimeState:
+    key: str
+    value: str
+    updated_at: int
+
+
 class Storage:
     """SQLite WAL store with a single-transaction commit boundary."""
 
@@ -153,6 +166,16 @@ class Storage:
             )
             found.update(row["message_id"] for row in rows)
         return found
+
+    def has_message_id(self, message_id: str) -> bool:
+        """Cheap single-row check used as a source-level skip callback."""
+        if not message_id:
+            return False
+        row = self._conn.execute(
+            "SELECT 1 FROM emails WHERE message_id = ? LIMIT 1",
+            (message_id,),
+        ).fetchone()
+        return row is not None
 
     def get_cursor(self, account: str) -> SyncCursor | None:
         row = self._conn.execute(
@@ -311,6 +334,33 @@ class Storage:
                 )
         return len(cursors)
 
+    def get_runtime_state(self, key: str) -> RuntimeState | None:
+        row = self._conn.execute(
+            "SELECT key, value, updated_at FROM runtime_state WHERE key = ?",
+            (key,),
+        ).fetchone()
+        if row is None:
+            return None
+        return RuntimeState(
+            key=row["key"], value=row["value"], updated_at=row["updated_at"]
+        )
+
+    def set_runtime_state(
+        self, key: str, value: str, *, updated_at: int | None = None
+    ) -> None:
+        timestamp = int(time.time()) if updated_at is None else int(updated_at)
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO runtime_state (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (key, value, timestamp),
+            )
+
     def latest_briefing(self) -> BriefingRecord | None:
         row = self._conn.execute(
             "SELECT * FROM briefings ORDER BY created_at DESC, rowid DESC LIMIT 1"
@@ -332,11 +382,38 @@ class Storage:
         )
 
 
+def serialize_ai_summary(
+    summary_points: Sequence[str] | None,
+    action_item: str | None = None,
+    deadline: str | None = None,
+) -> str | None:
+    """Compact JSON for `emails.ai_summary`; `None` when there are no points.
+
+    Only Stage 1 structured output (points/action/deadline) is stored; message
+    bodies never reach this function. The column stays TEXT so rows written by
+    v2 (plain summary strings) remain readable.
+    """
+    points = [point for point in (summary_points or ()) if point]
+    if not points:
+        return None
+    return json.dumps(
+        {
+            "summary_points": points,
+            "action_item": action_item,
+            "deadline": deadline,
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+
 __all__ = [
     "BriefingRecord",
     "CommitResult",
     "DEFAULT_DB_PATH",
     "EmailRecord",
+    "RuntimeState",
     "Storage",
     "SyncCursor",
+    "serialize_ai_summary",
 ]

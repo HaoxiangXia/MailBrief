@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -11,7 +12,7 @@ from urllib.parse import quote, urlencode
 
 import httpx
 
-from .base import EmailItem, SourceError, SourceFetchResult
+from .base import EmailItem, KnownMessageId, SourceError, SourceFetchResult
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +23,9 @@ SELECT = (
 )
 PREFER = 'outlook.body-content-type="text", odata.maxpagesize=50'
 REQUEST_TIMEOUT = 60.0
+MAX_BODY_CHARS = 64 * 1024
+GONE_FALLBACK_SECONDS = 86400
+GONE_OVERLAP_SECONDS = 300
 FOLDERS: tuple[tuple[str, str], ...] = (
     ("inbox", "inbox"),
     ("junk", "junkemail"),
@@ -126,6 +130,8 @@ class OutlookGraphSource:
         row: dict[str, Any],
         *,
         min_received_at: int | None = None,
+        known_message_id: KnownMessageId | None = None,
+        seen: set[str] | None = None,
     ) -> EmailItem | None:
         raw_id = row.get("id")
         row_id = str(raw_id).strip() if raw_id is not None else ""
@@ -146,6 +152,15 @@ class OutlookGraphSource:
                 "outlook: message missing internetMessageId, using fallback id=%s",
                 row_id,
             )
+
+        # Already stored or repeated within this batch: skip before touching
+        # attachments/body so capped re-reads still reach the delta end.
+        if known_message_id is not None and known_message_id(message_id):
+            return None
+        if seen is not None:
+            if message_id in seen:
+                return None
+            seen.add(message_id)
 
         received = row.get("receivedDateTime")
         if received is None or not str(received).strip():
@@ -180,8 +195,11 @@ class OutlookGraphSource:
             if (recipient.get("emailAddress") or {}).get("address")
         )
         body = row.get("body") or {}
-        content = body.get("content") or ""
+        content = str(body.get("content") or "")
         content_type = str(body.get("contentType") or "text").lower()
+        is_truncated = len(content) > MAX_BODY_CHARS
+        if is_truncated:
+            content = content[:MAX_BODY_CHARS]
         names = (
             await self._attachment_names(client, token, row_id)
             if row_id and bool(row.get("hasAttachments"))
@@ -195,12 +213,13 @@ class OutlookGraphSource:
             to_addrs=to_addrs,
             subject=row.get("subject"),
             received_at=received_at,
-            body_text=str(content),
+            body_text=content,
             body_format="html" if content_type == "html" else "text",
             has_attachments=bool(names),
             attachment_names=names,
             size=0,
             source_uid=row_id,
+            is_truncated=is_truncated,
         )
 
     async def _fetch_folder(
@@ -211,10 +230,14 @@ class OutlookGraphSource:
         delta_link: str | None,
         *,
         last_sync_at: int | None,
+        max_items: int | None = None,
+        known_message_id: KnownMessageId | None = None,
     ) -> tuple[list[EmailItem], str | None]:
         rebuilt = False
         items: list[EmailItem] = []
+        seen: set[str] = set()
         next_link = delta_link
+        truncated = False
         if delta_link is None:
             collect_items = False
             min_received_at: int | None = None
@@ -231,6 +254,8 @@ class OutlookGraphSource:
                     raise SourceError("outlook", "delta_gone")
                 rebuilt = True
                 items.clear()
+                seen.clear()
+                truncated = False
                 next_link = None
                 if delta_link is None:
                     collect_items = False
@@ -238,9 +263,15 @@ class OutlookGraphSource:
                     url = self._delta_url(folder, select="id")
                 else:
                     collect_items = True
-                    min_received_at = max(
-                        0, (last_sync_at or int(self._clock())) - 300
-                    )
+                    if last_sync_at:
+                        min_received_at = max(
+                            0, int(last_sync_at) - GONE_OVERLAP_SECONDS
+                        )
+                    else:
+                        min_received_at = max(
+                            0,
+                            int(self._clock()) - GONE_FALLBACK_SECONDS,
+                        )
                     url = self._delta_url(folder, select=SELECT)
                 continue
             if response.status_code in (401, 403):
@@ -248,21 +279,36 @@ class OutlookGraphSource:
             if response.status_code != 200:
                 raise SourceError("outlook", f"http_{response.status_code}")
             data = _json(response)
+            next_page = data.get("@odata.nextLink")
             if collect_items:
-                for row in data.get("value", []):
+                # Parse each page in place and drop the raw payload before the
+                # next request so history pages never accumulate as dicts.
+                rows = data.get("value") or []
+                for index, row in enumerate(rows):
                     item = await self._parse_message(
                         client,
                         token,
                         row,
                         min_received_at=min_received_at,
+                        known_message_id=known_message_id,
+                        seen=seen,
                     )
-                    if item is not None:
-                        items.append(item)
+                    if item is None:
+                        continue
+                    items.append(item)
+                    if max_items is not None and len(items) >= max_items:
+                        if index + 1 < len(rows) or next_page:
+                            # Stopped mid-set: a deltaLink here would skip mail.
+                            truncated = True
+                        break
             returned_delta = data.get("@odata.deltaLink")
             if returned_delta:
                 next_link = str(returned_delta)
-            url = data.get("@odata.nextLink")
+            url = None if truncated else next_page
+            del data
 
+        if truncated:
+            return items, None
         return items, next_link
 
     async def fetch(
@@ -271,10 +317,19 @@ class OutlookGraphSource:
         *,
         uidvalidity: str | None = None,
         last_sync_at: int | None = None,
+        max_items: int | None = None,
+        known_message_id: KnownMessageId | None = None,
     ) -> SourceFetchResult:
         del uidvalidity
+        if max_items is not None and max_items <= 0:
+            return SourceFetchResult(
+                account=self.account,
+                next_cursor=cursor,
+                last_sync_at=int(self._clock()),
+            )
         try:
-            token = self._token_provider()
+            # msal may issue a blocking HTTP refresh; keep the loop responsive.
+            token = await asyncio.to_thread(self._token_provider)
         except SourceError:
             raise
         except Exception as exc:
@@ -289,6 +344,7 @@ class OutlookGraphSource:
         owns_client = self._client is None
         all_items: list[EmailItem] = []
         new_cursors: dict[str, str | None] = {}
+        truncated = False
         try:
             for cursor_key, folder_name in FOLDERS:
                 folder_items, new_link = await self._fetch_folder(
@@ -297,13 +353,19 @@ class OutlookGraphSource:
                     folder_name,
                     folder_cursors[cursor_key],
                     last_sync_at=last_sync_at,
+                    max_items=max_items,
+                    known_message_id=known_message_id,
                 )
                 all_items.extend(folder_items)
                 new_cursors[cursor_key] = new_link
+                if new_link is None:
+                    truncated = True
             return SourceFetchResult(
                 account=self.account,
                 items=tuple(all_items),
-                next_cursor=json.dumps(new_cursors),
+                # A folder that hit max_items never yields a deltaLink; keeping
+                # the whole-source cursor unchanged avoids skipping its mail.
+                next_cursor=None if truncated else json.dumps(new_cursors),
                 last_sync_at=int(self._clock()),
             )
         finally:
@@ -311,4 +373,12 @@ class OutlookGraphSource:
                 await client.aclose()
 
 
-__all__ = ["FOLDERS", "GRAPH_BASE", "OutlookGraphSource", "PREFER"]
+__all__ = [
+    "FOLDERS",
+    "GONE_FALLBACK_SECONDS",
+    "GONE_OVERLAP_SECONDS",
+    "GRAPH_BASE",
+    "MAX_BODY_CHARS",
+    "OutlookGraphSource",
+    "PREFER",
+]

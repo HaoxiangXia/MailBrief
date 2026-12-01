@@ -70,13 +70,12 @@ class FakeImap:
             if query == "ALL" or query.startswith("SINCE"):
                 return "OK", [" ".join(str(uid) for uid in self.uids).encode()]
             if query.startswith("UID "):
-                if query == "UID 6:*" or query == "UID 1:*":
-                    return "OK", [
-                        " ".join(
-                            str(uid) for uid in self.uids if uid >= 6
-                        ).encode()
-                    ]
-                return "OK", [b""]
+                start = int(query.split()[1].split(":")[0])
+                return "OK", [
+                    " ".join(
+                        str(uid) for uid in self.uids if uid >= start
+                    ).encode()
+                ]
             return "NO", [b"bad query"]
         if command == "FETCH":
             uid = int(args[0])
@@ -91,7 +90,7 @@ class FakeImap:
                 return "OK", [(meta, self.header)]
             if "BODY.PEEK[" in spec:
                 part = spec.split("[", 1)[1].split("]", 1)[0]
-                return "OK", [(f"1 (BODY[{part}] {{10}}".encode(), self.body)]
+                return "OK", [(f"1 (BODY[{part}]<0> {{{len(self.body)}}}".encode(), self.body)]
             raise AssertionError(f"unexpected FETCH spec: {spec}")
         raise AssertionError(f"unexpected UID command: {command}")
 
@@ -149,7 +148,7 @@ def test_incremental_fetch_uses_two_step_peek_only() -> None:
     assert item.source_uid == "6"
     assert result.next_cursor == "6"
     assert any("BODY.PEEK[HEADER]" in spec for spec in fake.fetches)
-    assert any("BODY.PEEK[1]" in spec for spec in fake.fetches)
+    assert "BODY.PEEK[1]<0.65536>" in " ".join(fake.fetches)
     assert not any("BODY.PEEK[]" in spec for spec in fake.fetches)
     assert not any(
         call[0] == "uid" and call[1] == "STORE" for call in fake.calls
@@ -194,6 +193,99 @@ def test_body_is_truncated_to_64k() -> None:
     fake = FakeImap(uids=[6], body=b"x" * (70 * 1024))
     result = _run(_source(fake).fetch("5", uidvalidity="100"))
     assert len(result.items[0].body_text.encode("utf-8")) == 64 * 1024
+    assert result.items[0].is_truncated is True
+
+
+def test_part_size_over_limit_marks_truncated() -> None:
+    structure = SINGLE_STRUCTURE.replace(b"12 1", b"100000 1")
+    fake = FakeImap(uids=[6], body=b"x" * (64 * 1024), structure=structure)
+    result = _run(_source(fake).fetch("5", uidvalidity="100"))
+    assert result.items[0].is_truncated is True
+
+
+def test_part_at_limit_is_not_marked_truncated() -> None:
+    structure = SINGLE_STRUCTURE.replace(b"12 1", b"65536 1")
+    fake = FakeImap(uids=[6], body=b"y" * (64 * 1024), structure=structure)
+    result = _run(_source(fake).fetch("5", uidvalidity="100"))
+    assert result.items[0].is_truncated is False
+
+
+def test_text_plain_attachment_loses_to_html_body() -> None:
+    structure = (
+        b'(("TEXT" "PLAIN" ("CHARSET" "utf-8" "NAME" "notes.txt") NIL NIL'
+        b' "7BIT" 10 1 NIL NIL ("ATTACHMENT" ("FILENAME" "notes.txt")))'
+        b'("TEXT" "HTML" ("CHARSET" "utf-8") NIL NIL "7BIT" 20 1'
+        b" NIL NIL NIL)"
+        b' "MIXED")'
+    )
+    fake = FakeImap(uids=[6], body=b"<p>real body</p>", structure=structure)
+    result = _run(_source(fake).fetch("5", uidvalidity="100"))
+    item = result.items[0]
+    assert item.body_format == "html"
+    assert item.body_text == "<p>real body</p>"
+    assert item.attachment_names == ("notes.txt",)
+    assert item.has_attachments is True
+    assert "BODY.PEEK[2]<0.65536>" in " ".join(fake.fetches)
+    assert not any(spec.startswith("(BODY.PEEK[1]") for spec in fake.fetches)
+
+
+def test_base64_partial_body_does_not_raise() -> None:
+    encoded = base64.b64encode("你好世界".encode("utf-8") * 100)
+    structure = SINGLE_STRUCTURE.replace(b'"7BIT"', b'"BASE64"')
+    fake = FakeImap(uids=[6], body=encoded[:30], structure=structure)
+    result = _run(_source(fake).fetch("5", uidvalidity="100"))
+    assert result.items[0].body_text.startswith("你好")
+
+
+def test_base64_padded_body_is_decoded_fully() -> None:
+    body = base64.b64encode(b"hello")
+    structure = SINGLE_STRUCTURE.replace(b'"7BIT"', b'"BASE64"')
+    fake = FakeImap(uids=[6], body=body, structure=structure)
+    result = _run(_source(fake).fetch("5", uidvalidity="100"))
+    assert result.items[0].body_text == "hello"
+
+
+def test_quoted_printable_trailing_escape_is_dropped() -> None:
+    body = b"=E4=BD=A0=E5=A5=BD="
+    structure = SINGLE_STRUCTURE.replace(b'"7BIT"', b'"QUOTED-PRINTABLE"')
+    fake = FakeImap(uids=[6], body=body, structure=structure)
+    result = _run(_source(fake).fetch("5", uidvalidity="100"))
+    assert result.items[0].body_text == "你好"
+
+
+def test_quoted_printable_truncated_utf8_is_replaced_not_raised() -> None:
+    body = b"=E4=BD=A0=E5=A5=BD=EF"
+    structure = SINGLE_STRUCTURE.replace(b'"7BIT"', b'"QUOTED-PRINTABLE"')
+    fake = FakeImap(uids=[6], body=body, structure=structure)
+    result = _run(_source(fake).fetch("5", uidvalidity="100"))
+    assert result.items[0].body_text.startswith("你好")
+
+
+def test_max_items_limits_batch_and_cursor() -> None:
+    fake = FakeImap(uids=list(range(10, 20)))
+    result = _run(_source(fake).fetch("9", uidvalidity="100", max_items=3))
+    assert [item.source_uid for item in result.items] == ["10", "11", "12"]
+    assert result.next_cursor == "12"
+    body_specs = [
+        spec for spec in fake.fetches if spec.startswith("(BODY.PEEK[1]")
+    ]
+    assert len(body_specs) == 3
+    assert "BODY.PEEK[13]" not in " ".join(fake.fetches)
+
+
+def test_max_items_none_fetches_every_uid() -> None:
+    fake = FakeImap(uids=list(range(10, 20)))
+    result = _run(_source(fake).fetch("9", uidvalidity="100"))
+    assert len(result.items) == 10
+    assert result.next_cursor == "19"
+
+
+def test_max_items_zero_returns_empty_without_cursor_advance() -> None:
+    fake = FakeImap(uids=list(range(10, 20)))
+    result = _run(_source(fake).fetch("9", uidvalidity="100", max_items=0))
+    assert result.items == ()
+    assert result.next_cursor == "9"
+    assert not fake.fetches
 
 
 def test_uidvalidity_change_searches_recent_window() -> None:
