@@ -127,38 +127,47 @@ class OutlookGraphSource:
         *,
         min_received_at: int | None = None,
     ) -> EmailItem | None:
-        row_id = row.get("id")
+        raw_id = row.get("id")
+        row_id = str(raw_id).strip() if raw_id is not None else ""
         if "@removed" in row:
-            logger.debug("outlook: skipping @removed delta row id=%s", row_id)
-            return None
-        message_id = row.get("internetMessageId")
-        if not message_id:
-            logger.warning(
-                "outlook: skipping message missing internetMessageId id=%s",
-                row_id,
-            )
-            return None
-        received = row.get("receivedDateTime")
-        if not received:
-            logger.warning(
-                "outlook: skipping message missing receivedDateTime id=%s",
-                row_id,
-            )
+            logger.debug("outlook: skipping @removed delta row id=%s", row_id or raw_id)
             return None
 
-        try:
-            received_at = int(
-                datetime.fromisoformat(
-                    str(received).replace("Z", "+00:00")
-                ).timestamp()
-            )
-        except ValueError:
+        raw_message_id = row.get("internetMessageId")
+        message_id = str(raw_message_id).strip() if raw_message_id is not None else ""
+        if not message_id:
+            if not row_id:
+                logger.warning(
+                    "outlook: skipping message missing both internetMessageId and id"
+                )
+                return None
+            message_id = f"graph:{row_id}"
             logger.warning(
-                "outlook: skipping message with unparsable receivedDateTime=%r id=%s",
-                received,
+                "outlook: message missing internetMessageId, using fallback id=%s",
                 row_id,
             )
-            return None
+
+        received = row.get("receivedDateTime")
+        if received is None or not str(received).strip():
+            received_at = int(self._clock())
+            logger.warning(
+                "outlook: message missing receivedDateTime, using current time id=%s",
+                row_id,
+            )
+        else:
+            try:
+                received_at = int(
+                    datetime.fromisoformat(
+                        str(received).strip().replace("Z", "+00:00")
+                    ).timestamp()
+                )
+            except ValueError:
+                received_at = int(self._clock())
+                logger.warning(
+                    "outlook: message has unparsable receivedDateTime=%r, using current time id=%s",
+                    received,
+                    row_id,
+                )
 
         if min_received_at is not None and received_at < min_received_at:
             return None
@@ -174,13 +183,13 @@ class OutlookGraphSource:
         content = body.get("content") or ""
         content_type = str(body.get("contentType") or "text").lower()
         names = (
-            await self._attachment_names(client, token, str(row_id or ""))
-            if bool(row.get("hasAttachments"))
+            await self._attachment_names(client, token, row_id)
+            if row_id and bool(row.get("hasAttachments"))
             else ()
         )
         return EmailItem(
             account=self.account,
-            message_id=str(message_id),
+            message_id=message_id,
             from_addr=str(from_email.get("address") or ""),
             from_name=from_email.get("name"),
             to_addrs=to_addrs,
@@ -191,7 +200,7 @@ class OutlookGraphSource:
             has_attachments=bool(names),
             attachment_names=names,
             size=0,
-            source_uid=str(row_id or ""),
+            source_uid=row_id,
         )
 
     async def _fetch_folder(

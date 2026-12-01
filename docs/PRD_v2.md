@@ -115,7 +115,7 @@
 * **强制请求头透传**：由于 HTTP Header 不会编码进 `@odata.nextLink` 或 `@odata.deltaLink`，**每一次翻页与增量轮询都必须显式携带** `Prefer: outlook.body-content-type="text"`（由微软服务端直接输出干净纯文本，绕开 Outlook VML/HTML 清洗坑）以及 `Prefer: odata.maxpagesize=50`。
 
 
-* **防御性解析**：响应循环开头必须过滤掉包含 `@removed` 字段的对象（`debug` 日志跳过），并对缺少 `internetMessageId`（日志包含 Graph 行 `id`）或缺少/无法解析 `receivedDateTime` 的对象输出 `warning` 日志后跳过，防止静默吞信或 `KeyError`。
+* **防御性解析与字段兜底**：响应循环开头必须过滤掉包含 `@removed` 字段的对象（`debug` 日志跳过）。为避免因 Graph 省略可选字段导致新邮件静默漏信：当缺少 `internetMessageId` 时，使用稳定的合成 ID `graph:{id}` 兜底并输出 `warning` 日志（包含 Graph 行 `id`），仅当行 `id` 与 `internetMessageId` 同时缺失或为空时才输出 `warning` 日志跳过；当缺少或无法解析 `receivedDateTime` 时，回退为同步时钟 `int(clock())` 并输出 `warning` 日志（包含 Graph 行 `id`），保留消息不丢弃；所有异常行均留痕记录，绝不静默丢信或触发 `KeyError`。
 
 
 * **真实附件名按需拉取**：仅当 `hasAttachments == True` 时，请求 `GET /v1.0/me/messages/{id}/attachments?$select=name,isInline`，**过滤掉 `isInline == True` 的内嵌签名图/追踪图**，仅保留真实附件文件名。

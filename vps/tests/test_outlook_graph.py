@@ -271,7 +271,7 @@ def test_410_twice_raises_source_error() -> None:
     assert raised.value.reason == "delta_gone"
 
 
-def test_removed_and_missing_fields_are_skipped_and_logged(caplog) -> None:
+def test_removed_and_missing_fields_fallback_and_logging(caplog) -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         if "junk" in str(request.url):
             return httpx.Response(
@@ -286,6 +286,12 @@ def test_removed_and_missing_fields_are_skipped_and_logged(caplog) -> None:
             json={
                 "value": [
                     {"id": "rem-1", "@removed": {"reason": "deleted"}},
+                    {"receivedDateTime": "2026-01-01T00:00:00Z"},
+                    {
+                        "id": "",
+                        "internetMessageId": "  ",
+                        "receivedDateTime": "2026-01-01T00:00:00Z",
+                    },
                     {"id": "no-mid-1", "receivedDateTime": "2026-01-01T00:00:00Z"},
                     {"id": "no-date-1", "internetMessageId": "<no-date@example.com>"},
                     {
@@ -293,6 +299,7 @@ def test_removed_and_missing_fields_are_skipped_and_logged(caplog) -> None:
                         "internetMessageId": "<bad-date@example.com>",
                         "receivedDateTime": "not-a-timestamp",
                     },
+                    {"id": "no-mid-no-date-1", "subject": "Both missing"},
                     _message("<valid@example.com>"),
                 ],
                 "@odata.deltaLink": "https://graph.microsoft.com/inbox-delta-2",
@@ -300,15 +307,57 @@ def test_removed_and_missing_fields_are_skipped_and_logged(caplog) -> None:
         )
 
     with caplog.at_level(logging.DEBUG, logger="mailbrief.sources.outlook_graph"):
-        result = _run(_source(handler).fetch(_cursor()))
+        result = _run(_source(handler, clock=lambda: 1234.9).fetch(_cursor()))
 
-    assert [item.message_id for item in result.items] == ["<valid@example.com>"]
+    assert [(item.message_id, item.received_at) for item in result.items] == [
+        ("graph:no-mid-1", 1767225600),
+        ("<no-date@example.com>", 1234),
+        ("<bad-date@example.com>", 1234),
+        ("graph:no-mid-no-date-1", 1234),
+        ("<valid@example.com>", 1767225600),
+    ]
+    assert result.items[0].source_uid == "no-mid-1"
+
     debug_msgs = [r.message for r in caplog.records if r.levelno == logging.DEBUG]
     warn_msgs = [r.message for r in caplog.records if r.levelno == logging.WARNING]
     assert any("@removed" in msg and "rem-1" in msg for msg in debug_msgs)
-    assert any("no-mid-1" in msg for msg in warn_msgs)
+    assert (
+        sum(
+            1
+            for msg in warn_msgs
+            if "missing both internetMessageId and id" in msg
+        )
+        == 2
+    )
+    assert sum(1 for msg in warn_msgs if "no-mid-1" in msg) == 1
     assert any("no-date-1" in msg for msg in warn_msgs)
     assert any("bad-date-1" in msg for msg in warn_msgs)
+    assert sum(1 for msg in warn_msgs if "no-mid-no-date-1" in msg) == 2
+
+
+def test_missing_internet_message_id_fallback_is_deterministic() -> None:
+    row = {
+        "id": "AQMkADAwATM0MDAAMS1iNTcw",
+        "subject": "MailBrief Outlook incremental test 03:30",
+        "receivedDateTime": "2026-12-01T03:31:23Z",
+    }
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if "junk" in str(request.url):
+            return httpx.Response(
+                200,
+                json={"value": [], "@odata.deltaLink": "https://graph.microsoft.com/junk-delta-2"},
+            )
+        return httpx.Response(
+            200,
+            json={"value": [row], "@odata.deltaLink": "https://graph.microsoft.com/inbox-delta-2"},
+        )
+
+    first = _run(_source(handler).fetch(_cursor()))
+    second = _run(_source(handler).fetch(_cursor()))
+    assert [item.message_id for item in first.items] == ["graph:AQMkADAwATM0MDAAMS1iNTcw"]
+    assert first.items[0].message_id == second.items[0].message_id
+    assert first.items[0].subject == "MailBrief Outlook incremental test 03:30"
 
 
 def test_attachment_names_and_inline_only_filtered_in_incremental_path() -> None:
