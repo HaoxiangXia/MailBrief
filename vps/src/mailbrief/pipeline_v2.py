@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 import uuid
 from typing import Any
@@ -23,6 +24,8 @@ from .pipeline import (
 from .rules_engine import RulesStore
 from .sources.base import EmailItem, Source, fetch_safely
 from .storage import BriefingRecord, EmailRecord, Storage, SyncCursor
+
+logger = logging.getLogger(__name__)
 
 
 class _NullWorker:
@@ -71,6 +74,7 @@ class PipelineV2(Pipeline):
             )
             results.append((source, result))
             if result.error:
+                logger.warning("source %s failed: %s", source.account, result.error)
                 stats.source_errors.append(f"{source.account}: {result.error}")
         return results
 

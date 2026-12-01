@@ -48,7 +48,7 @@
 * 不构建 Webmail 收件箱或支持邮件发送/回复。
 * 不对 PDF/图片附件做 OCR 或内容解析（仅提取并提示非内嵌附件文件名）。
 * 不在 VPS 或外部 GPU 集群部署本地深度学习 NER / VLM。
-* 当前版本明确取舍为**仅同步各邮箱收件箱（`Inbox`）**，不扫描 `JunkEmail` / `Spam` 文件夹（避免垃圾邮件消耗 LLM 额度，后续按需扩展）。
+* IMAP 源（Gmail / QQ）仅同步收件箱（`INBOX`），不扫描垃圾邮件目录；`OutlookGraphSource` 同步 **`Inbox` + `JunkEmail`** 两个目录（个人版 Outlook 反垃圾极易误杀首次联系邮件，故放开 `JunkEmail` 并以规则过滤与少量额外 LLM 额度消耗换取零漏信）。
 
 
 
@@ -59,7 +59,7 @@
 系统全部收敛于单台 Azure 1GB RAM VPS，取消外部中转层，数据流呈单向线性管道：
 
 1. **多源适配器层（`src/sources/`）**：
-* `OutlookGraphSource`：通过 Microsoft Graph API Delta Query 拉取个人版 Outlook 收件箱增量。
+* `OutlookGraphSource`：通过 Microsoft Graph API Delta Query 拉取个人版 Outlook `inbox` 与 `junkemail` 双目录增量。
 
 
 * `ImapSource`：一套通用只读 IMAP 拉取器，同时对接 Gmail（16 位应用专用密码）与 QQ 邮箱（16 位授权码）。
@@ -109,19 +109,19 @@
 
 
 * **Delta Query 增量拉取与硬伤防护**：
-* **首次初始化（跳过历史旧信）**：请求 `GET /v1.0/me/mailFolders('Inbox')/messages/delta?changeType=created&$filter=receivedDateTime ge {当前UTC时间}&$select=id,internetMessageId,subject,from,toRecipients,receivedDateTime,hasAttachments,body`，以单次空响应拿到最新 `@odata.deltaLink`。
+* **首次初始化（跳过历史旧信，无 `$filter`）**：个人租户 Graph Delta 将 `changeType=created` 与 `$filter=receivedDateTime ge ...` 叠加时存在静默漏信及空格/OData 解析风险，故全程不使用 `$filter`（查询参数值亦不含空格）。首次初始化各目录（`GET /v1.0/me/mailFolders/inbox/messages/delta` 与 `GET /v1.0/me/mailFolders/junkemail/messages/delta`）时，仅携带 `changeType=created&$select=id` 沿 `@odata.nextLink` 廉价翻页并丢弃历史条目，仅保存最终 `@odata.deltaLink`（双目录游标以 JSON `{"inbox": "...", "junk": "..."}` 存于 `sync_cursors.cursor_value`；兼容旧版纯字符串游标作为 `inbox` 增量起点并惰性初始化 `junk`）。
 
 
 * **强制请求头透传**：由于 HTTP Header 不会编码进 `@odata.nextLink` 或 `@odata.deltaLink`，**每一次翻页与增量轮询都必须显式携带** `Prefer: outlook.body-content-type="text"`（由微软服务端直接输出干净纯文本，绕开 Outlook VML/HTML 清洗坑）以及 `Prefer: odata.maxpagesize=50`。
 
 
-* **防御性解析**：响应循环开头必须过滤掉包含 `@removed` 字段、或缺少 `internetMessageId` / `receivedDateTime` 的部分变更对象，防止已读/移动/删除事件触发 `KeyError`。
+* **防御性解析**：响应循环开头必须过滤掉包含 `@removed` 字段的对象（`debug` 日志跳过），并对缺少 `internetMessageId`（日志包含 Graph 行 `id`）或缺少/无法解析 `receivedDateTime` 的对象输出 `warning` 日志后跳过，防止静默吞信或 `KeyError`。
 
 
 * **真实附件名按需拉取**：仅当 `hasAttachments == True` 时，请求 `GET /v1.0/me/messages/{id}/attachments?$select=name,isInline`，**过滤掉 `isInline == True` 的内嵌签名图/追踪图**，仅保留真实附件文件名。
 
 
-* **`410 Gone` 自动重建**：当微软回收旧 `deltaLink` 返回 `410`（`syncStateNotFound` / `resyncRequired`）时，自动以 `sync_cursors.last_sync_at - 300`（上次成功同步基准时间减 5 分钟，而非当前时间）为起点重建 `deltaLink`，配合前置 `message_id` 去重保证不漏不重。
+* **`410 Gone` 自动重建**：当微软回收旧 `deltaLink` 返回 `410`（`syncStateNotFound` / `resyncRequired`）时，对该目录重新发起全字段 Delta（`changeType=created&$select=id,internetMessageId,...`，同样不带 `$filter`），在客户端按 `received_at >= (last_sync_at or now) - 300` 过滤回补（配合前置 `message_id` 去重保证不漏不重）并保存新 `deltaLink`；重建过程若再次返回 `410` 则抛出 `delta_gone`。
 
 
 
@@ -231,7 +231,7 @@
 CREATE TABLE sync_cursors (
     account TEXT PRIMARY KEY,                   -- 'outlook' | 'gmail' | 'qq'
     protocol TEXT NOT NULL,                     -- 'graph_delta' | 'imap_uid'
-    cursor_value TEXT,                          -- Graph 存 deltaLink；IMAP 存 last_uid
+    cursor_value TEXT,                          -- Graph 存 {"inbox","junk"} JSON；IMAP 存 last_uid
     uidvalidity TEXT,                           -- 仅 IMAP 使用
     last_sync_at INTEGER NOT NULL,              -- 上次成功同步的 Unix 秒（Graph 410 重建锚点）
     updated_at INTEGER NOT NULL

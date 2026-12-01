@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 
 import pytest
 
@@ -358,3 +359,16 @@ def test_failed_llm_item_is_rendered_as_dead_letter(settings, tmp_path) -> None:
     rendered = BriefingRenderer().render_html(captured[0])
     assert "⚠️ 异常未解析提醒" in rendered
     assert "失败 1" in rendered
+
+
+def test_source_failure_logs_warning(settings, tmp_path, caplog) -> None:
+    db = tmp_path / "mailbrief.db"
+    bad = FakeSource("outlook", error="auth_expired")
+    with caplog.at_level(logging.WARNING, logger="mailbrief.pipeline_v2"):
+        stats = _run(settings, Storage(db), [bad], delivery=None)
+    assert stats.source_errors == ["outlook: auth_expired"]
+    assert any(
+        record.levelno == logging.WARNING
+        and "source outlook failed: auth_expired" in record.message
+        for record in caplog.records
+    )

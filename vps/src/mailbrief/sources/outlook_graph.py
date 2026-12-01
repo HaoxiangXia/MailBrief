@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import time
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Callable
 from urllib.parse import quote, urlencode
 
 import httpx
 
 from .base import EmailItem, SourceError, SourceFetchResult
+
+logger = logging.getLogger(__name__)
 
 GRAPH_BASE = "https://graph.microsoft.com/v1.0"
 SELECT = (
@@ -18,6 +22,10 @@ SELECT = (
 )
 PREFER = 'outlook.body-content-type="text", odata.maxpagesize=50'
 REQUEST_TIMEOUT = 60.0
+FOLDERS: tuple[tuple[str, str], ...] = (
+    ("inbox", "inbox"),
+    ("junk", "junkemail"),
+)
 
 
 def _json(response: httpx.Response) -> dict[str, Any]:
@@ -28,6 +36,24 @@ def _json(response: httpx.Response) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise SourceError("outlook", "response_not_object")
     return payload
+
+
+def _parse_cursor(cursor: str | None) -> dict[str, str | None]:
+    if not cursor or not cursor.strip():
+        return {key: None for key, _folder in FOLDERS}
+    stripped = cursor.strip()
+    if stripped.startswith("{"):
+        try:
+            payload = json.loads(stripped)
+        except ValueError:
+            payload = None
+        if isinstance(payload, dict):
+            return {
+                key: str(payload[key]) if payload.get(key) else None
+                for key, _folder in FOLDERS
+            }
+    # Legacy plain-string cursor is the Inbox deltaLink; Junk initializes lazily.
+    return {"inbox": cursor, "junk": None}
 
 
 class OutlookGraphSource:
@@ -54,19 +80,14 @@ class OutlookGraphSource:
             "Prefer": PREFER,
         }
 
-    def _initial_url(self, anchor: int | None) -> str:
-        seconds = anchor if anchor is not None else int(self._clock())
-        since = datetime.fromtimestamp(seconds, timezone.utc).strftime(
-            "%Y-%m-%dT%H:%M:%SZ"
-        )
+    def _delta_url(self, folder: str, *, select: str) -> str:
         query = urlencode(
             {
                 "changeType": "created",
-                "$filter": f"receivedDateTime ge {since}",
-                "$select": SELECT,
+                "$select": select,
             }
         )
-        return f"{self._base_url}/me/mailFolders('Inbox')/messages/delta?{query}"
+        return f"{self._base_url}/me/mailFolders/{folder}/messages/delta?{query}"
 
     async def _request(
         self, client: httpx.AsyncClient, url: str, token: str
@@ -103,12 +124,26 @@ class OutlookGraphSource:
         client: httpx.AsyncClient,
         token: str,
         row: dict[str, Any],
+        *,
+        min_received_at: int | None = None,
     ) -> EmailItem | None:
+        row_id = row.get("id")
         if "@removed" in row:
+            logger.debug("outlook: skipping @removed delta row id=%s", row_id)
             return None
         message_id = row.get("internetMessageId")
+        if not message_id:
+            logger.warning(
+                "outlook: skipping message missing internetMessageId id=%s",
+                row_id,
+            )
+            return None
         received = row.get("receivedDateTime")
-        if not message_id or not received:
+        if not received:
+            logger.warning(
+                "outlook: skipping message missing receivedDateTime id=%s",
+                row_id,
+            )
             return None
 
         try:
@@ -118,10 +153,18 @@ class OutlookGraphSource:
                 ).timestamp()
             )
         except ValueError:
+            logger.warning(
+                "outlook: skipping message with unparsable receivedDateTime=%r id=%s",
+                received,
+                row_id,
+            )
+            return None
+
+        if min_received_at is not None and received_at < min_received_at:
             return None
 
         from_obj = row.get("from") or {}
-        from_email = (from_obj.get("emailAddress") or {})
+        from_email = from_obj.get("emailAddress") or {}
         to_addrs = tuple(
             str((recipient.get("emailAddress") or {}).get("address") or "")
             for recipient in (row.get("toRecipients") or [])
@@ -131,7 +174,7 @@ class OutlookGraphSource:
         content = body.get("content") or ""
         content_type = str(body.get("contentType") or "text").lower()
         names = (
-            await self._attachment_names(client, token, str(row.get("id") or ""))
+            await self._attachment_names(client, token, str(row_id or ""))
             if bool(row.get("hasAttachments"))
             else ()
         )
@@ -148,8 +191,70 @@ class OutlookGraphSource:
             has_attachments=bool(names),
             attachment_names=names,
             size=0,
-            source_uid=str(row.get("id") or ""),
+            source_uid=str(row_id or ""),
         )
+
+    async def _fetch_folder(
+        self,
+        client: httpx.AsyncClient,
+        token: str,
+        folder: str,
+        delta_link: str | None,
+        *,
+        last_sync_at: int | None,
+    ) -> tuple[list[EmailItem], str | None]:
+        rebuilt = False
+        items: list[EmailItem] = []
+        next_link = delta_link
+        if delta_link is None:
+            collect_items = False
+            min_received_at: int | None = None
+            url: str | None = self._delta_url(folder, select="id")
+        else:
+            collect_items = True
+            min_received_at = None
+            url = delta_link
+
+        while url:
+            response = await self._request(client, url, token)
+            if response.status_code == 410:
+                if rebuilt:
+                    raise SourceError("outlook", "delta_gone")
+                rebuilt = True
+                items.clear()
+                next_link = None
+                if delta_link is None:
+                    collect_items = False
+                    min_received_at = None
+                    url = self._delta_url(folder, select="id")
+                else:
+                    collect_items = True
+                    min_received_at = max(
+                        0, (last_sync_at or int(self._clock())) - 300
+                    )
+                    url = self._delta_url(folder, select=SELECT)
+                continue
+            if response.status_code in (401, 403):
+                raise SourceError("outlook", "auth_expired")
+            if response.status_code != 200:
+                raise SourceError("outlook", f"http_{response.status_code}")
+            data = _json(response)
+            if collect_items:
+                for row in data.get("value", []):
+                    item = await self._parse_message(
+                        client,
+                        token,
+                        row,
+                        min_received_at=min_received_at,
+                    )
+                    if item is not None:
+                        items.append(item)
+            returned_delta = data.get("@odata.deltaLink")
+            if returned_delta:
+                next_link = str(returned_delta)
+            url = data.get("@odata.nextLink")
+
+        return items, next_link
 
     async def fetch(
         self,
@@ -168,50 +273,28 @@ class OutlookGraphSource:
         if not token:
             raise SourceError("outlook", "auth_required")
 
+        folder_cursors = _parse_cursor(cursor)
         client = self._client or httpx.AsyncClient(
             timeout=httpx.Timeout(REQUEST_TIMEOUT)
         )
         owns_client = self._client is None
-        rebuilt = False
-        items: list[EmailItem] = []
-        next_cursor = cursor
-        anchor = (
-            max(0, last_sync_at - 300)
-            if cursor is None and last_sync_at is not None
-            else None
-        )
-        url = cursor or self._initial_url(anchor)
+        all_items: list[EmailItem] = []
+        new_cursors: dict[str, str | None] = {}
         try:
-            while url:
-                response = await self._request(client, url, token)
-                if response.status_code == 410:
-                    if rebuilt:
-                        raise SourceError("outlook", "delta_gone")
-                    rebuilt = True
-                    items.clear()
-                    next_cursor = None
-                    anchor = max(0, (last_sync_at or int(self._clock())) - 300)
-                    url = self._initial_url(anchor)
-                    continue
-                if response.status_code in (401, 403):
-                    raise SourceError("outlook", "auth_expired")
-                if response.status_code != 200:
-                    raise SourceError(
-                        "outlook", f"http_{response.status_code}"
-                    )
-                data = _json(response)
-                for row in data.get("value", []):
-                    item = await self._parse_message(client, token, row)
-                    if item is not None:
-                        items.append(item)
-                delta_link = data.get("@odata.deltaLink")
-                if delta_link:
-                    next_cursor = str(delta_link)
-                url = data.get("@odata.nextLink")
+            for cursor_key, folder_name in FOLDERS:
+                folder_items, new_link = await self._fetch_folder(
+                    client,
+                    token,
+                    folder_name,
+                    folder_cursors[cursor_key],
+                    last_sync_at=last_sync_at,
+                )
+                all_items.extend(folder_items)
+                new_cursors[cursor_key] = new_link
             return SourceFetchResult(
                 account=self.account,
-                items=tuple(items),
-                next_cursor=next_cursor,
+                items=tuple(all_items),
+                next_cursor=json.dumps(new_cursors),
                 last_sync_at=int(self._clock()),
             )
         finally:
@@ -219,4 +302,4 @@ class OutlookGraphSource:
                 await client.aclose()
 
 
-__all__ = ["GRAPH_BASE", "OutlookGraphSource", "PREFER"]
+__all__ = ["FOLDERS", "GRAPH_BASE", "OutlookGraphSource", "PREFER"]

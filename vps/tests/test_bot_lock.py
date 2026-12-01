@@ -38,6 +38,7 @@ def _settings(worker, llm, telegram, lock_path: Path, **overrides) -> Settings:
         telegram_chat_id="42",
         telegram_api_base=telegram.base_url,
         lock_path=lock_path,
+        db_path=lock_path.parent / "mailbrief.db",
         ack_id_retries=2,
     )
     values.update(overrides)
