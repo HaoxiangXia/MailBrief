@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import pwd
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -40,6 +41,7 @@ def _run_installer(
     sudo_user: str,
     home: str,
     state_dir: str,
+    extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env.pop("SUDO_USER", None)
@@ -47,6 +49,7 @@ def _run_installer(
     env["SUDO_USER"] = sudo_user
     env["HOME"] = home
     env["MAILBRIEF_STATE_DIR"] = state_dir
+    env.update(extra_env or {})
     return subprocess.run(
         ["bash", str(ROOT / "deploy" / "install-vps.sh"), *args],
         cwd=ROOT,
@@ -54,6 +57,7 @@ def _run_installer(
         capture_output=True,
         text=True,
         check=False,
+        timeout=10,
     )
 
 
@@ -78,7 +82,7 @@ def test_installer_sudo_dry_run_uses_sudo_user_home() -> None:
     assert f"owner={user}:" in result.stdout
 
 
-@pytest.mark.parametrize("bad_state_dir", ["/", "relative/state", "~/.local/state"])
+@pytest.mark.parametrize("bad_state_dir", ["/", "/tmp/..", "relative/state", "~/.local/state"])
 def test_installer_rejects_unsafe_state_dir(bad_state_dir: str) -> None:
     user = pwd.getpwuid(os.getuid()).pw_name
 
@@ -93,8 +97,8 @@ def test_installer_rejects_unsafe_state_dir(bad_state_dir: str) -> None:
     assert "MAILBRIEF_STATE_DIR" in result.stderr
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="requires a non-root login user")
-def test_installer_rejects_target_home_as_state_dir() -> None:
+@pytest.mark.parametrize("suffix", ["", "/missing/.."])
+def test_installer_rejects_target_home_as_state_dir(suffix) -> None:
     user = pwd.getpwuid(os.getuid()).pw_name
     home = pwd.getpwnam(user).pw_dir
 
@@ -102,11 +106,62 @@ def test_installer_rejects_target_home_as_state_dir() -> None:
         ["--dry-run"],
         sudo_user=user,
         home="/root",
-        state_dir=home,
+        state_dir=home + suffix,
     )
 
     assert result.returncode != 0
     assert "target home" in result.stderr
+
+
+@pytest.mark.parametrize("list_succeeds", [True, False])
+def test_installer_only_replaces_cron_after_read_or_missing_table(tmp_path, list_succeeds) -> None:
+    user = pwd.getpwuid(os.getuid()).pw_name
+    mock_bin = tmp_path / "bin"
+    mock_bin.mkdir()
+    uv = mock_bin / "uv"
+    uv.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    uv.chmod(0o700)
+    crontab = mock_bin / "crontab"
+    crontab.write_text(
+        '#!/bin/sh\nif [ "$1" = -l ]; then\n'
+        '    printf "%s\\n" "$CRON_LIST_ERROR" >&2\n    exit 1\nfi\n'
+        'cat > "$CRON_CAPTURE"\n',
+        encoding="utf-8",
+    )
+    crontab.chmod(0o700)
+    capture = tmp_path / "installed.cron"
+    state = tmp_path / "state"
+    result = _run_installer(
+        ["--install-cron"], sudo_user=user, home="/root", state_dir=str(state),
+        extra_env={
+            "PATH": f"{mock_bin}:{os.environ['PATH']}",
+            "CRON_LIST_ERROR": f"no crontab for {user}" if list_succeeds else "Permission denied",
+            "CRON_CAPTURE": str(capture),
+        },
+    )
+    if list_succeeds:
+        assert result.returncode == 0, result.stderr
+        assert "# BEGIN MAILBRIEF" in capture.read_text(encoding="utf-8")
+        assert state.stat().st_mode & 0o777 == 0o700
+    else:
+        assert result.returncode != 0
+        assert "could not read crontab" in result.stderr
+        assert not capture.exists()
+
+
+def test_preflight_prints_only_location_and_rule_on_scan_hit(tmp_path) -> None:
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    script = shutil.copyfile(ROOT / "scripts" / "phase0_check.sh", scripts / "phase0_check.sh")
+    sample = tmp_path / "scan.sample"
+    sensitive_value = "never-print-this-value"
+    sample.write_text(f"header\nAPI{'_TOKEN'}={sensitive_value}\n", encoding="utf-8")
+    result = subprocess.run(
+        ["bash", str(script), "--offline"], capture_output=True, text=True, check=False, timeout=10,
+    )
+    assert result.returncode == 1
+    assert "scan.sample:2 v1_reference" in result.stdout
+    assert sensitive_value not in result.stdout + result.stderr
 
 
 def test_bot_unit_uses_one_writable_state_dir() -> None:

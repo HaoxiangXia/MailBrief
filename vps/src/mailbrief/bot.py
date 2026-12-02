@@ -20,6 +20,7 @@ import json
 import logging
 import sys
 from dataclasses import replace
+from http import HTTPStatus
 
 from .config import ConfigError, Settings
 from .telegram import TelegramClient, TelegramError
@@ -249,7 +250,13 @@ class HttpTrigger:
             from .push import run_once
 
             result = await run_once(self.settings, trigger_type="manual")
-            await self._respond(writer, 200, {"ok": True, **result.as_dict()})
+            status = {
+                "ok": 200,
+                "locked": 409,
+                "delivery_failed": 502,
+                "commit_failed": 500,
+            }.get(result.status, 500)
+            await self._respond(writer, status, {"ok": result.status == "ok", **result.as_dict()})
         except Exception as exc:  # never leak a body/traceback to the caller
             logger.warning("trigger: request failed: %s", type(exc).__name__)
             try:
@@ -268,7 +275,7 @@ class HttpTrigger:
         writer: asyncio.StreamWriter, status: int, payload: dict
     ) -> None:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        reason = {200: "OK", 400: "Bad Request", 401: "Unauthorized", 404: "Not Found", 500: "Internal Server Error"}.get(status, "Error")
+        reason = HTTPStatus(status).phrase
         writer.write(
             f"HTTP/1.1 {status} {reason}\r\n"
             "Content-Type: application/json; charset=utf-8\r\n"
@@ -329,6 +336,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         if http_port > 0 and not settings.trigger_token:
             raise ConfigError("--http-port requires MAILBRIEF_TRIGGER_TOKEN")
+        settings = replace(settings, trigger_port=http_port)
         if args.http_host is not None:
             settings = replace(settings, trigger_host=args.http_host)
         if args.http_only and http_port <= 0:

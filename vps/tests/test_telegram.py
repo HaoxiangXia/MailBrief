@@ -147,6 +147,75 @@ def test_html_400_falls_back_to_plain_once() -> None:
         telegram.close()
 
 
+@pytest.mark.parametrize("last_status", [200, 429])
+def test_429_retries_twice_with_capped_delays(settings, monkeypatch, last_status) -> None:
+    delays = []
+    requests = []
+    statuses = iter((429, 429, last_status))
+    retry_times = iter((4, 90, 90))
+
+    async def sleep(delay):
+        delays.append(delay)
+
+    def handler(request):
+        requests.append(request.content)
+        status = next(statuses)
+        return httpx.Response(status, json={
+            "ok": status == 200, "parameters": {"retry_after": next(retry_times)},
+        })
+
+    monkeypatch.setattr("mailbrief.telegram.asyncio.sleep", sleep)
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = TelegramClient(settings, client=http)
+            if last_status == 429:
+                with pytest.raises(TelegramError, match="telegram_http_429"):
+                    await client.send_chunks(["<b>Hello</b>"])
+            else:
+                assert len(await client.send_chunks(["<b>Hello</b>"])) == 1
+
+    asyncio.run(scenario())
+    assert delays == [4, 15]
+    assert len(requests) == 3 and len(set(requests)) == 1
+
+
+@pytest.mark.parametrize("description", ["Bad Request: chat not found", "Bad Request: not enough rights"])
+def test_non_html_400_does_not_fallback(settings, description) -> None:
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(400, json={"description": description})
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = TelegramClient(settings, client=http)
+            with pytest.raises(TelegramError, match="telegram_http_400"):
+                await client.send_chunks(["<b>Hello</b>"])
+
+    asyncio.run(scenario())
+    assert len(calls) == 1
+
+
+def test_blank_html_chunks_are_never_sent(settings) -> None:
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(200, json={"ok": True})
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = TelegramClient(settings, client=http)
+            assert len(await client.send_chunks(["", "<b> &nbsp;\n</b>", "<b>Hi</b>"])) == 1
+            with pytest.raises(TelegramError, match="telegram_empty_chunk"):
+                await client.send_html_chunk("<b> &nbsp;\n</b>")
+
+    asyncio.run(scenario())
+    assert len(calls) == 1
+
+
 def test_telegram_500_raises() -> None:
     telegram = MockTelegramAPI(fail_status=500)
     settings = _settings(telegram)

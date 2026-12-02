@@ -119,18 +119,18 @@ def test_existing_message_ids_is_batched_and_deduplicated(tmp_path: Path) -> Non
         storage.close()
 
 
-def test_commit_is_idempotent_and_persists_metadata(tmp_path: Path) -> None:
+def test_duplicate_briefing_id_rolls_back_email_and_cursor(tmp_path: Path) -> None:
     storage = Storage(tmp_path / "mailbrief.db")
     try:
         email = _email("<one@example.com>", attachments=("report.pdf",))
         first = storage.commit(_briefing(), [email], [_cursor("outlook")])
-        second = storage.commit(_briefing(), [email], [_cursor("outlook", "cursor-2")])
+        new_email = _email("<new@example.com>")
+        with pytest.raises(sqlite3.IntegrityError):
+            storage.commit(_briefing(), [new_email], [_cursor("outlook", "cursor-2")])
         assert first.briefing_inserted is True
         assert first.emails_inserted == 1
         assert first.cursors_written == 1
-        assert second.briefing_inserted is False
-        assert second.emails_inserted == 0
-        assert second.cursors_written == 1
+        assert not storage.has_message_id(new_email.message_id)
 
         row = storage.connection.execute(
             "SELECT attachment_names, has_attachments FROM emails WHERE message_id = ?",
@@ -142,7 +142,7 @@ def test_commit_is_idempotent_and_persists_metadata(tmp_path: Path) -> None:
         latest = storage.latest_briefing()
         assert latest is not None
         assert latest.id == "20261130_120000_abcd"
-        assert storage.get_cursor("outlook").cursor_value == "cursor-2"  # type: ignore[union-attr]
+        assert storage.get_cursor("outlook").cursor_value == "cursor-1"
     finally:
         storage.close()
 

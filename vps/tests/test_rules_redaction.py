@@ -6,7 +6,7 @@ import pytest
 import yaml
 
 from mailbrief.redaction import Redactor, apply_budget, mask_privacy_subject
-from mailbrief.rules_engine import RuleLoadError, RulesStore, classify
+from mailbrief.rules_engine import RuleLoadError, RulesStore, classify, parse_rules
 
 from tests.helpers import FIXTURES_DIR, load_fixture_rows
 
@@ -28,8 +28,14 @@ def test_l1_l2_classification_uses_rules_yaml() -> None:
     assert classify(rules, "deals@shopnow.example", "限时优惠 50% off", "") == "noise"
     assert classify(rules, "billing@bank.example", "您的信用卡账单", "") == "privacy"
     assert classify(rules, "alice@company.example", "Re: 项目排期讨论", "见附件") is None
-    # Explicit L1-before-L2 ordering: a keyword in both sets stays noise.
-    assert classify(rules, "deals@shopnow.example", "广告 账单", "") == "noise"
+    assert classify(rules, "deals@shopnow.example", "广告 账单", "点击退订") == "privacy"
+    assert classify(rules, "sender@example.com", "Account notice", "OTP 123456\n点击退订") == "privacy"
+
+
+def test_unsubscribe_footer_does_not_filter_an_ordinary_notification() -> None:
+    rules = _rules()
+    assert classify(rules, "sender@example.com", "Status update", "Manage preferences or unsubscribe") is None
+    assert classify(rules, "sender@example.com", "Unsubscribe", "") == "noise"
 
 
 def test_l2_account_takeover_subject_terms_classify_privacy() -> None:
@@ -95,6 +101,27 @@ def test_invalid_subject_pattern_raises_rule_load_error(tmp_path: Path) -> None:
     rules_path.write_text(yaml.safe_dump(document, allow_unicode=True), encoding="utf-8")
     with pytest.raises(RuleLoadError, match="subject_patterns"):
         RulesStore(rules_path).load()
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        (("noise",), {}),
+        (("privacy",), []),
+        (("noise", "body_keywords"), "unsubscribe"),
+        (("privacy", "sender_patterns"), ""),
+        (("redaction", "url_param_pattern"), "(?P<other>value)"),
+        (("folding", "storm_annotation"), "{count} {unknown}"),
+    ],
+)
+def test_misconfigured_rules_fail_at_load(path, value) -> None:
+    document = yaml.safe_load((VPS_ROOT / "rules.yaml").read_text(encoding="utf-8"))
+    block = document
+    for key in path[:-1]:
+        block = block[key]
+    block[path[-1]] = value
+    with pytest.raises(RuleLoadError, match=path[-1]):
+        parse_rules(document)
 
 
 def test_l3_numbered_entities_stable_and_incrementing() -> None:

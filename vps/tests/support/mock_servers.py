@@ -123,8 +123,8 @@ class MockLLM(_Server):
         payload = handler._read_json()
         messages = payload.get("messages") or []
         user = ""
-        if isinstance(messages, list) and messages:
-            user = str(messages[-1].get("content", ""))
+        if isinstance(messages, list) and len(messages) >= 2:
+            user = str(messages[1].get("content", ""))
         is_batch = "<UNTRUSTED_EMAIL_METADATA>" in user
         match = None if is_batch else self._SUBJECT_RE.search(user)
         subject = match.group(1).strip() if match else ""
@@ -267,7 +267,7 @@ class MockLLM(_Server):
         with self._lock:
             for payload in self.requests:
                 messages = payload.get("messages") or []
-                user = str(messages[-1].get("content", "")) if messages else ""
+                user = str(messages[1].get("content", "")) if len(messages) >= 2 else ""
                 if needle in user:
                     return copy.deepcopy(payload)
         return None
@@ -277,8 +277,8 @@ class MockLLM(_Server):
             result = []
             for payload in self.requests:
                 messages = payload.get("messages") or []
-                if messages:
-                    result.append(str(messages[-1].get("content", "")))
+                if len(messages) >= 2:
+                    result.append(str(messages[1].get("content", "")))
             return result
 
     @property
@@ -290,7 +290,7 @@ class MockLLM(_Server):
         with self._lock:
             for payload in self.requests:
                 messages = payload.get("messages") or []
-                user = str(messages[-1].get("content", "")) if messages else ""
+                user = str(messages[1].get("content", "")) if len(messages) >= 2 else ""
                 if "<UNTRUSTED_EMAIL_METADATA>" in user:
                     return copy.deepcopy(payload)
         return None
@@ -300,7 +300,7 @@ class MockLLM(_Server):
             result = []
             for payload in self.requests:
                 messages = payload.get("messages") or []
-                user = str(messages[-1].get("content", "")) if messages else ""
+                user = str(messages[1].get("content", "")) if len(messages) >= 2 else ""
                 if "<UNTRUSTED_EMAIL_METADATA>" in user:
                     result.append(user)
             return result
@@ -418,7 +418,7 @@ class MockTelegramAPI(_Server):
                 {
                     "ok": False,
                     "error_code": status,
-                    "description": f"mock telegram error {status}",
+                    "description": "Bad Request: can't parse entities" if status == 400 else f"mock telegram error {status}",
                 },
             )
 

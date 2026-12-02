@@ -221,7 +221,6 @@ class Storage:
                     privacy_skipped_count, noise_skipped_count, failed_count,
                     content_text, push_channel, push_status, created_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO NOTHING
                 """,
                 (
                     briefing.id,

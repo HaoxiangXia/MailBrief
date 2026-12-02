@@ -141,6 +141,7 @@ class _Prepared:
     from_name: str
     original_subject: str
     display_subject: str
+    attachment_names: tuple[str, ...]
     status: str
     category: str | None
     summary_points: list[str] = field(default_factory=list)
@@ -220,41 +221,30 @@ class Pipeline:
         label, match_reason = classify_with_reason(
             rules, item.from_addr, original_subject, body
         )
-        if label == "noise":
-            return _Prepared(
-                item=item,
-                row_id=uuid.uuid4().hex,
-                from_name=from_name,
-                original_subject=original_subject,
-                display_subject="",
-                status="skipped_noise",
-                category="noise",
-                noise_reason=match_reason,
-            )
-        if label == "privacy":
-            return _Prepared(
-                item=item,
-                row_id=uuid.uuid4().hex,
-                from_name=from_name,
-                original_subject=original_subject,
-                display_subject=mask_privacy_subject(original_subject),
-                status="skipped_privacy",
-                category="privacy",
-            )
-
         redactor = Redactor(rules)
-        redacted_subject = redactor.redact(original_subject)
-        redacted_body = budget_from_rules(redactor.redact(body), rules)
+        llm_subject = llm_body = ""
+        if label == "noise":
+            display_subject = ""
+            status = "skipped_noise"
+        elif label == "privacy":
+            display_subject = mask_privacy_subject(original_subject)
+            status = "skipped_privacy"
+        else:
+            display_subject = llm_subject = redactor.redact(original_subject)
+            llm_body = budget_from_rules(redactor.redact(body), rules)
+            status = "pending"
         return _Prepared(
             item=item,
             row_id=uuid.uuid4().hex,
-            from_name=from_name,
+            from_name=redactor.redact(from_name),
             original_subject=original_subject,
-            display_subject=redacted_subject,
-            status="pending",
-            category=None,
-            llm_subject=redacted_subject,
-            llm_body=redacted_body,
+            display_subject=display_subject,
+            attachment_names=tuple(redactor.redact(name) for name in item.attachment_names),
+            status=status,
+            category=label,
+            llm_subject=llm_subject,
+            llm_body=llm_body,
+            noise_reason=match_reason if label == "noise" else None,
         )
 
     async def _summarize(self, candidate: _Candidate) -> LLMResult:
@@ -430,7 +420,7 @@ class Pipeline:
             reason = exc.reason if isinstance(exc, LLMError) else type(exc).__name__
             logger.warning("stage2 batch overview failed: %s", reason)
         else:
-            return batch.overview, list(batch.action_items)
+            return batch.overview, list(batch.action_items) or self._local_action_items(prepared)
         return self._local_overview(prepared, stats), self._local_action_items(
             prepared
         )
@@ -568,7 +558,7 @@ class Pipeline:
                     has_attachments=bool(
                         item.has_attachments or item.attachment_names
                     ),
-                    attachment_names=list(item.attachment_names),
+                    attachment_names=list(prepared_item.attachment_names),
                     is_truncated=bool(item.is_truncated),
                     folded_count=prepared_item.folded_count,
                     failure_reason=prepared_item.failure_reason,
@@ -609,7 +599,7 @@ class Pipeline:
                     has_attachments=bool(
                         item.has_attachments or item.attachment_names
                     ),
-                    attachment_names=tuple(item.attachment_names),
+                    attachment_names=prepared_item.attachment_names,
                     received_at=item.received_at,
                     status=prepared_item.status,
                     category=prepared_item.category,
@@ -703,7 +693,9 @@ class Pipeline:
         fetched = await self._fetch_sources(stats)
         new_items = self._collect_new_items(fetched)
         effective_limit = (
-            self.settings.max_emails_per_run if limit is None else limit
+            self.settings.max_emails_per_run
+            if limit is None
+            else min(limit, self.settings.max_emails_per_run)
         )
         selected, _truncated = self._select(new_items, effective_limit)
         new_ids = {item.message_id for item in new_items}

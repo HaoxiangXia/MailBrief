@@ -23,6 +23,7 @@ SELECT = (
 )
 PREFER = 'outlook.body-content-type="text", odata.maxpagesize=50'
 REQUEST_TIMEOUT = 60.0
+MAX_PAGES = 50
 MAX_BODY_CHARS = 64 * 1024
 GONE_FALLBACK_SECONDS = 86400
 GONE_OVERLAP_SECONDS = 300
@@ -75,6 +76,7 @@ class OutlookGraphSource:
         self._token_provider = token_provider
         self._client = http_client
         self._base_url = base_url.rstrip("/")
+        self._base_origin = self._origin(httpx.URL(self._base_url))
         self._clock = clock
 
     def _headers(self, token: str) -> dict[str, str]:
@@ -84,20 +86,43 @@ class OutlookGraphSource:
             "Prefer": PREFER,
         }
 
-    def _delta_url(self, folder: str, *, select: str) -> str:
+    def _delta_url(self, folder: str) -> str:
         query = urlencode(
             {
                 "changeType": "created",
-                "$select": select,
+                "$select": SELECT,
             }
         )
         return f"{self._base_url}/me/mailFolders/{folder}/messages/delta?{query}"
+
+    @staticmethod
+    def _origin(url: httpx.URL) -> tuple[str, str, int | None]:
+        return url.scheme, url.host, url.port
+
+    def _pagination_link(self, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise SourceError("outlook", "invalid_pagination_link")
+        try:
+            url = httpx.URL(value)
+        except httpx.InvalidURL as exc:
+            raise SourceError("outlook", "invalid_pagination_link") from exc
+        origin = self._origin(url)
+        if (
+            url.is_absolute_url
+            and not url.userinfo
+            and url.scheme in {"http", "https"}
+            and (origin == self._base_origin or origin == ("https", "graph.microsoft.com", None))
+        ):
+            return value
+        raise SourceError("outlook", "invalid_pagination_link")
 
     async def _request(
         self, client: httpx.AsyncClient, url: str, token: str
     ) -> httpx.Response:
         try:
-            return await client.get(url, headers=self._headers(token))
+            return await client.get(url, headers=self._headers(token), follow_redirects=False)
         except (httpx.TimeoutException, httpx.TransportError) as exc:
             raise SourceError("outlook", "transport_error") from exc
 
@@ -111,17 +136,25 @@ class OutlookGraphSource:
             f"{self._base_url}/me/messages/{quote(str(message_id), safe='')}"
             "/attachments?$select=name,isInline"
         )
-        response = await self._request(client, url, token)
-        if response.status_code != 200:
-            raise SourceError("outlook", f"attachments_http_{response.status_code}")
         names: list[str] = []
-        for attachment in _json(response).get("value", []):
-            if attachment.get("isInline") is True:
-                continue
-            name = attachment.get("name")
-            if name:
-                names.append(str(name))
-        return tuple(names)
+        for _ in range(MAX_PAGES):
+            response = await self._request(client, url, token)
+            if response.status_code == 404:
+                return ()
+            if response.status_code != 200:
+                raise SourceError("outlook", f"attachments_http_{response.status_code}")
+            data = _json(response)
+            for attachment in data.get("value", []):
+                if attachment.get("isInline") is True:
+                    continue
+                name = attachment.get("name")
+                if name:
+                    names.append(str(name))
+            next_page = self._pagination_link(data.get("@odata.nextLink"))
+            if next_page is None:
+                return tuple(names)
+            url = next_page
+        raise SourceError("outlook", "attachment_page_limit")
 
     async def _parse_message(
         self,
@@ -236,18 +269,11 @@ class OutlookGraphSource:
         rebuilt = False
         items: list[EmailItem] = []
         seen: set[str] = set()
-        next_link = delta_link
-        truncated = False
-        if delta_link is None:
-            collect_items = False
-            min_received_at: int | None = None
-            url: str | None = self._delta_url(folder, select="id")
-        else:
-            collect_items = True
-            min_received_at = None
-            url = delta_link
+        collect_items = delta_link is not None
+        min_received_at: int | None = None
+        url = self._pagination_link(delta_link) or self._delta_url(folder)
 
-        while url:
+        for _ in range(MAX_PAGES):
             response = await self._request(client, url, token)
             if response.status_code == 410:
                 if rebuilt:
@@ -255,14 +281,7 @@ class OutlookGraphSource:
                 rebuilt = True
                 items.clear()
                 seen.clear()
-                truncated = False
-                next_link = None
-                if delta_link is None:
-                    collect_items = False
-                    min_received_at = None
-                    url = self._delta_url(folder, select="id")
-                else:
-                    collect_items = True
+                if collect_items:
                     if last_sync_at:
                         min_received_at = max(
                             0, int(last_sync_at) - GONE_OVERLAP_SECONDS
@@ -272,14 +291,15 @@ class OutlookGraphSource:
                             0,
                             int(self._clock()) - GONE_FALLBACK_SECONDS,
                         )
-                    url = self._delta_url(folder, select=SELECT)
+                url = self._delta_url(folder)
                 continue
             if response.status_code in (401, 403):
                 raise SourceError("outlook", "auth_expired")
             if response.status_code != 200:
                 raise SourceError("outlook", f"http_{response.status_code}")
             data = _json(response)
-            next_page = data.get("@odata.nextLink")
+            next_page = self._pagination_link(data.get("@odata.nextLink"))
+            returned_delta = self._pagination_link(data.get("@odata.deltaLink"))
             if collect_items:
                 # Parse each page in place and drop the raw payload before the
                 # next request so history pages never accumulate as dicts.
@@ -299,17 +319,12 @@ class OutlookGraphSource:
                     if max_items is not None and len(items) >= max_items:
                         if index + 1 < len(rows) or next_page:
                             # Stopped mid-set: a deltaLink here would skip mail.
-                            truncated = True
+                            return items, None
                         break
-            returned_delta = data.get("@odata.deltaLink")
-            if returned_delta:
-                next_link = str(returned_delta)
-            url = None if truncated else next_page
-            del data
-
-        if truncated:
-            return items, None
-        return items, next_link
+            if next_page is None:
+                return items, returned_delta
+            url = next_page
+        raise SourceError("outlook", "delta_page_limit")
 
     async def fetch(
         self,

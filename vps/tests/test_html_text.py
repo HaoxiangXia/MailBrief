@@ -27,6 +27,13 @@ def test_blank_line_collapse() -> None:
     assert normalize_text("  a  \n  b  ") == "a\nb"
 
 
+def test_removed_nodes_preserve_text_after_closing_tags() -> None:
+    assert html_to_text(
+        "<div><style>p { color: red }</style>Starts here"
+        "<b> in bold</b><script>hidden()</script> and continues.</div>"
+    ) == "Starts here in bold and continues."
+
+
 def test_quoted_history_markers_are_removed() -> None:
     cases = [
         ("Visible conclusion\n\n-----Original Message-----\nOLD_SECRET_A", "Visible conclusion"),

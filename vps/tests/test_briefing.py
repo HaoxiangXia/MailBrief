@@ -23,6 +23,7 @@ from mailbrief.briefing import (
 )
 from mailbrief.models import ActionChecklistItem
 from mailbrief.pipeline import BriefingDraft, DisplayItem
+from mailbrief.telegram import strip_html_tags
 
 
 def _item(
@@ -494,6 +495,14 @@ def _fits_chunk(text: str) -> bool:
 
 def _visible_html(text: str) -> str:
     return html.unescape(re.sub(r"<[^>]+>", "", text))
+
+
+def test_render_chunks_collapses_long_whitespace_and_omits_empty_parts() -> None:
+    draft = _draft([_item(1, subject="Before" + " \t" * 4000 + "after")])
+    chunks = BriefingRenderer().render_chunks(draft, limit=120)
+    assert all(strip_html_tags(chunk).strip() for chunk in chunks)
+    assert "Before after" in "\n".join(chunks)
+    assert split_html_balanced("<b> &nbsp; </b>") == []
 
 
 def test_split_html_balanced_long_bold_keeps_tags_paired() -> None:

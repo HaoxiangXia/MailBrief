@@ -226,7 +226,7 @@ def test_twenty_mail_fixture_template_telegram_commit_no_leak(
         telegram.close()
 
 
-def test_repeated_explicit_briefing_id_is_idempotent(settings, tmp_path) -> None:
+def test_repeated_explicit_briefing_id_leaves_original_commit_intact(settings, tmp_path) -> None:
     item = next(
         row
         for row in load_fixture_items()
@@ -253,7 +253,9 @@ def test_repeated_explicit_briefing_id_is_idempotent(settings, tmp_path) -> None
         second_item = replace_item(item, "<fixture-06b@company.example>", subject="Re: 后续")
         source.items.append(second_item)
         second = asyncio.run(_run(tuned, db, [source], telegram, briefing_id=fixed))
-        assert second.committed is True
+        assert second.delivered is True
+        assert second.committed is False
+        assert second.commit_error == "storage_commit:IntegrityError"
 
         with Storage(db) as storage:
             count = storage.connection.execute(
@@ -262,10 +264,7 @@ def test_repeated_explicit_briefing_id_is_idempotent(settings, tmp_path) -> None
             assert count == 1
             assert storage.existing_message_ids(
                 ["<fixture-06@company.example>", "<fixture-06b@company.example>"]
-            ) == {
-                "<fixture-06@company.example>",
-                "<fixture-06b@company.example>",
-            }
+            ) == {"<fixture-06@company.example>"}
     finally:
         llm.close()
         telegram.close()

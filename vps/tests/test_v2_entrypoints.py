@@ -9,6 +9,7 @@ import pytest
 from mailbrief import cli, push
 from mailbrief.bot import Bot
 from mailbrief.config import ConfigError, ImapAccountConfig
+from mailbrief.lock import ProcessLock
 from mailbrief.models import BatchOverview, LLMResult
 from mailbrief.pipeline import Pipeline, RunStats
 from mailbrief.sources.base import EmailItem, SourceError, SourceFetchResult
@@ -229,6 +230,13 @@ def test_bot_mail_survives_config_and_unexpected_errors(
     asyncio.run(bot._handle_mail(123))
     assert "运行失败：RuntimeError" in telegram.plain[-1]
 
+    async def locked(*args, **kwargs):
+        return push.JobResult(status="locked")
+
+    monkeypatch.setattr(push, "run_once", locked)
+    asyncio.run(bot._handle_mail(123))
+    assert "已有任务正在运行" in telegram.plain[-1]
+
 
 def test_handle_update_command_exception_does_not_escape(
     monkeypatch, settings
@@ -303,16 +311,37 @@ def test_bot_last_without_db_and_with_corrupt_db_survive(
 
 
 def test_cli_dry_run_uses_sources_without_commit(monkeypatch, settings, tmp_path) -> None:
-    settings = replace(settings, db_path=tmp_path / "mailbrief.db")
-    monkeypatch.setattr(cli, "build_sources", lambda _settings: [FakeSource()])
+    settings = replace(settings, db_path=tmp_path / "mailbrief.db", lock_path=tmp_path / "job.lock")
+    source = FakeSource()
+
+    def build_sources(configured):
+        assert not ProcessLock(configured.lock_path).acquire()
+        return [source]
+
+    monkeypatch.setattr(cli, "build_sources", build_sources)
     monkeypatch.setattr(cli, "Pipeline", functools.partial(Pipeline, llm=FakeLLM()))
+    with ProcessLock(settings.lock_path):
+        assert asyncio.run(
+            cli._run_dry(settings, trigger="manual", limit=None, briefing_id=None)
+        ) == cli.EXIT_LOCKED
+        assert not settings.db_path.exists()
     code = asyncio.run(
         cli._run_dry(settings, trigger="manual", limit=None, briefing_id=None)
     )
     assert code == 0
+    with ProcessLock(settings.lock_path):
+        assert source.max_items_calls
     with Storage(settings.db_path) as storage:
         assert storage.latest_briefing() is None
         assert storage.get_cursor("outlook") is None
+
+
+@pytest.mark.parametrize("command", ["--once", "run"])
+@pytest.mark.parametrize("limit", ["0", "-1"])
+def test_cli_rejects_nonpositive_limits(command, limit) -> None:
+    with pytest.raises(SystemExit) as raised:
+        cli.main([command, "--limit", limit])
+    assert raised.value.code == cli.EXIT_CONFIG
 
 
 def test_cli_exit_codes_map_commit_failed() -> None:

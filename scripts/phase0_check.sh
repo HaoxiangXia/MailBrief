@@ -433,9 +433,12 @@ check_deploy_templates() {
 
 check_no_v1_references() {
     section "v1 reference scan"
-    local pattern hits
+    local pattern file lineno hits=()
     pattern="${V1_CLOUD}|API""_TOKEN|MAILBRIEF_API""_BASE_URL|imap""_cursor|worker""_api|cloud""flare"
-    hits=$(grep -rInE \
+    while IFS= read -r -d '' file && IFS=: read -r lineno _; do
+        hits+=("${file#"$ROOT_DIR/"}:$lineno v1_reference")
+        ((${#hits[@]} < 8)) || break
+    done < <(grep -rInEoZ \
         --exclude-dir=.git \
         --exclude-dir=.venv \
         --exclude-dir=__pycache__ \
@@ -447,10 +450,10 @@ check_no_v1_references() {
         --exclude='*.db' \
         --exclude='*.db-*' \
         --exclude='*.pyc' \
-        -- "$pattern" "$ROOT_DIR" 2>/dev/null) || true
-    if [[ -n "$hits" ]]; then
+        -- "$pattern" "$ROOT_DIR" 2>/dev/null)
+    if ((${#hits[@]} > 0)); then
         fail "v1 references remain in the repository"
-        printf '%s\n' "$hits" | head -n 8 | while IFS= read -r line; do detail "$line"; done
+        for file in "${hits[@]}"; do detail "$file"; done
     else
         pass "v1 reference scan: clean"
     fi

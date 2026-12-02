@@ -8,6 +8,7 @@ import binascii
 import imaplib
 import quopri
 import re
+import ssl
 import time
 from datetime import datetime, timezone
 from email import policy
@@ -124,8 +125,7 @@ def _is_part(value: Any) -> bool:
     )
 
 
-def _disposition(node: Any) -> str | None:
-    """Return the part's Content-Disposition token ("inline"/"attachment")."""
+def _disposition(node: Any) -> list[Any] | None:
     if not isinstance(node, list):
         return None
     for item in node:
@@ -136,14 +136,15 @@ def _disposition(node: Any) -> str | None:
             and item[0].lower() in {"inline", "attachment"}
             and (item[1] is None or isinstance(item[1], list))
         ):
-            return item[0].lower()
+            return item
     return None
 
 
 def _collect_filenames(value: Any) -> list[str]:
     names: list[str] = []
     if isinstance(value, list):
-        if _is_part(value) and _disposition(value) == "inline":
+        disposition = _disposition(value) if _is_part(value) else None
+        if disposition and disposition[0].lower() == "inline":
             return names
         for index, item in enumerate(value):
             if isinstance(item, str) and item.lower() in {"name", "filename"}:
@@ -162,27 +163,28 @@ def _walk_parts(
     node: Any,
     prefix: str,
     text_parts: list[tuple[str, str, Any]],
-    *,
-    blocked: bool = False,
 ) -> None:
     if not isinstance(node, list) or not node:
         return
-    if _disposition(node) == "attachment":
-        blocked = True
-    if isinstance(node[0], list):
-        # Multipart BODYSTRUCTURE: child parts are the leading list items.
-        for index, child in enumerate(node, start=1):
-            if isinstance(child, list):
-                _walk_parts(
-                    child,
-                    f"{prefix}.{index}" if prefix else str(index),
-                    text_parts,
-                    blocked=blocked,
-                )
+    children = 0
+    while children < len(node) and isinstance(node[children], list):
+        children += 1
+    params_index = children + 1 if children else 2
+    params = node[params_index] if params_index < len(node) else None
+    disposition = _disposition(node)
+    if disposition and disposition[0].lower() == "attachment":
         return
-    if blocked:
+    disposition_params = disposition[1] if disposition else None
+    if any(
+        _param(parameters, name) is not None
+        for parameters in (params, disposition_params)
+        for name in ("name", "filename")
+    ):
         return
-    if len(node) >= 2 and isinstance(node[0], str) and isinstance(node[1], str):
+    if children:
+        for index, child in enumerate(node[:children], start=1):
+            _walk_parts(child, f"{prefix}.{index}" if prefix else str(index), text_parts)
+    elif _is_part(node):
         kind = f"{node[0]}/{node[1]}".lower()
         if kind in {"text/plain", "text/html"}:
             text_parts.append((prefix or "1", kind, node))
@@ -280,7 +282,7 @@ def _decode_body(raw: bytes, transfer_encoding: str | None, charset: str | None)
         data = data[:MAX_BODY_BYTES]
     try:
         return data.decode(charset or "utf-8", "replace")
-    except LookupError:
+    except (LookupError, UnicodeError):
         return data.decode("utf-8", "replace")
 
 
@@ -298,7 +300,10 @@ class ImapSource:
         self.config = config
         self.account = config.account
         self._client_factory = client_factory or (
-            lambda: imaplib.IMAP4_SSL(config.host, config.port, timeout=30)
+            lambda: imaplib.IMAP4_SSL(
+                config.host, config.port, timeout=60,
+                ssl_context=ssl.create_default_context(),
+            )
         )
         self._clock = clock
 

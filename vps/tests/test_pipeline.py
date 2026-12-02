@@ -373,9 +373,7 @@ def test_twenty_mail_fixture_end_to_end(settings, tmp_path, caplog) -> None:
         long_prompt = llm.request_for_subject("Quarterly planning notes")
         assert long_prompt is not None
         long_user = long_prompt["messages"][-1]["content"]
-        body_start = long_user.index("<UNTRUSTED_EMAIL_BODY>\n") + len(
-            "<UNTRUSTED_EMAIL_BODY>\n"
-        )
+        body_start = long_user.index("\nBody:\n") + len("\nBody:\n")
         body_end = long_user.index("\n</UNTRUSTED_EMAIL_BODY>")
         long_body = long_user[body_start:body_end]
         from mailbrief.rules_engine import RulesStore
@@ -669,6 +667,12 @@ def test_limit_advances_only_fully_processed_sources(settings, tmp_path) -> None
             "<two@example.com>",
             "<three@example.com>",
         }
+
+
+def test_requested_limit_cannot_exceed_configured_cap(settings, tmp_path) -> None:
+    settings = replace(settings, max_emails_per_run=1)
+    source = FakeSource("outlook", items=(_item("<one>"), _item("<two>")))
+    assert _run(settings, tmp_path / "mailbrief.db", [source], limit=100).total == 1
 
 
 def test_item_is_truncated_reaches_display(settings, tmp_path) -> None:
@@ -991,6 +995,49 @@ def test_stage_two_failure_degrades_without_blocking_delivery(
     assert draft.items[0].summary_points == ["事实一", "事实二"]
     assert "llm_schema_error" in caplog.text
     assert "body" not in caplog.text
+
+
+def test_empty_stage_two_checklist_keeps_stage_one_actions(settings, tmp_path) -> None:
+    source = FakeSource("outlook", items=(_item("<task>"),))
+    llm = FakeLLM(
+        category="action_required", summary_points=("First", "Second"),
+        action_item="Reply", deadline="Friday", batch_overview="Overview from Stage 2.",
+    )
+    collector = Collector()
+    stats = _run(settings, tmp_path / "mailbrief.db", [source], llm=llm, delivery=collector)
+    draft = collector.drafts[0]
+    assert not stats.batch_overview_fallback
+    assert draft.overview == "Overview from Stage 2."
+    assert draft.action_items == [ActionChecklistItem(task="Reply", deadline="Friday", ref="Subject")]
+
+
+def test_sender_and_attachment_names_share_the_email_redactor(settings, tmp_path) -> None:
+    phone = "138" + "00138000"
+    item = replace(
+        _item("<metadata>", subject=f"Contact {phone}", attachments=(f"{phone}.txt",)),
+        from_name=f"Sender {phone}",
+    )
+    stage_one_names = []
+
+    class CaptureLLM(FakeLLM):
+        async def summarize(self, **kwargs):
+            stage_one_names.append(kwargs["from_name"])
+            return await super().summarize(**kwargs)
+
+    llm = CaptureLLM()
+    collector = Collector()
+    db = tmp_path / "mailbrief.db"
+    _run(settings, db, [FakeSource("outlook", items=(item,))], llm=llm, delivery=collector)
+    assert stage_one_names == ["Sender [PHONE_1]"]
+    assert llm.batch_items[0].from_name == "Sender [PHONE_1]"
+    display = collector.drafts[0].items[0]
+    assert (display.subject, display.from_name, display.attachment_names) == (
+        "Contact [PHONE_1]", "Sender [PHONE_1]", ["[PHONE_1].txt"],
+    )
+    with Storage(db) as storage:
+        row = storage.connection.execute("SELECT from_name, attachment_names FROM emails").fetchone()
+        assert row["from_name"] == "Sender [PHONE_1]"
+        assert json.loads(row["attachment_names"]) == ["[PHONE_1].txt"]
 
 
 def test_pure_noise_round_still_delivers_and_commits(settings, tmp_path) -> None:

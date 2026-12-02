@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import ssl
 from typing import Any
 
 import pytest
@@ -117,6 +118,23 @@ def _run(coro):
     return asyncio.run(coro)
 
 
+def test_default_connection_verifies_tls(monkeypatch) -> None:
+    fake = FakeImap()
+    config = _source(fake).config
+    calls = []
+
+    def connect(host, port, *, timeout, ssl_context):
+        calls.append((host, port, timeout, ssl_context))
+        return fake
+
+    monkeypatch.setattr("mailbrief.sources.imap_client.imaplib.IMAP4_SSL", connect)
+    assert _run(ImapSource(config).fetch(None)).ok
+    [(host, port, timeout, context)] = calls
+    assert (host, port, timeout) == (config.host, config.port, 60)
+    assert context.check_hostname is True
+    assert context.verify_mode == ssl.CERT_REQUIRED
+
+
 def test_first_run_records_latest_uid_without_fetching_history() -> None:
     fake = FakeImap(uids=[10, 11, 12])
     result = _run(_source(fake).fetch(None))
@@ -171,11 +189,12 @@ def test_quoted_printable_transfer_encoding_is_decoded() -> None:
     assert result.items[0].body_text == "你好"
 
 
-def test_unknown_charset_falls_back_to_utf8() -> None:
-    structure = SINGLE_STRUCTURE.replace(b"utf-8", b"x-unknown")
-    fake = FakeImap(uids=[6], structure=structure)
+@pytest.mark.parametrize("charset", [b"x-unknown", b"idna"])
+def test_invalid_charset_falls_back_to_utf8(charset) -> None:
+    structure = SINGLE_STRUCTURE.replace(b"utf-8", charset)
+    fake = FakeImap(uids=[6], body=b"Odd", structure=structure)
     result = _run(_source(fake).fetch("5", uidvalidity="100"))
-    assert result.items[0].body_text == "hello body"
+    assert result.items[0].body_text == "Odd"
 
 
 def test_multipart_extracts_text_part_and_attachment_name() -> None:
@@ -210,10 +229,18 @@ def test_part_at_limit_is_not_marked_truncated() -> None:
     assert result.items[0].is_truncated is False
 
 
-def test_text_plain_attachment_loses_to_html_body() -> None:
+@pytest.mark.parametrize(
+    ("params", "disposition", "names"),
+    [
+        (b'("CHARSET" "utf-8" "NAME" "notes.txt")', b"NIL", ("notes.txt",)),
+        (b"NIL", b'("INLINE" ("FILENAME" "notes.txt"))', ()),
+        (b"NIL", b'("ATTACHMENT" NIL)', ()),
+    ],
+)
+def test_text_plain_attachment_loses_to_html_body(params, disposition, names) -> None:
     structure = (
-        b'(("TEXT" "PLAIN" ("CHARSET" "utf-8" "NAME" "notes.txt") NIL NIL'
-        b' "7BIT" 10 1 NIL NIL ("ATTACHMENT" ("FILENAME" "notes.txt")))'
+        b'(("TEXT" "PLAIN" ' + params + b' NIL NIL "7BIT" 10 1 NIL '
+        + disposition + b")"
         b'("TEXT" "HTML" ("CHARSET" "utf-8") NIL NIL "7BIT" 20 1'
         b" NIL NIL NIL)"
         b' "MIXED")'
@@ -223,8 +250,8 @@ def test_text_plain_attachment_loses_to_html_body() -> None:
     item = result.items[0]
     assert item.body_format == "html"
     assert item.body_text == "<p>real body</p>"
-    assert item.attachment_names == ("notes.txt",)
-    assert item.has_attachments is True
+    assert item.attachment_names == names
+    assert item.has_attachments is bool(names)
     assert "BODY.PEEK[2]<0.65536>" in " ".join(fake.fetches)
     assert not any(spec.startswith("(BODY.PEEK[1]") for spec in fake.fetches)
 

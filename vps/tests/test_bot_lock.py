@@ -278,15 +278,16 @@ def test_bot_last_splits_long_html_balanced(settings, tmp_path: Path) -> None:
         assert chunk.count("<b>") >= 1
 
 
-def test_http_port_zero_without_token_reaches_serve(
-    monkeypatch, settings
+@pytest.mark.parametrize("port", [0, 8383])
+def test_http_port_override_reaches_serve(
+    monkeypatch, settings, port
 ) -> None:
     configured = replace(
         settings,
         telegram_bot_token="",
         telegram_chat_id="",
-        trigger_token="",
-        trigger_port=0,
+        trigger_token="test-token" if port else "",
+        trigger_port=8282,
     )
     captured: dict = {}
 
@@ -301,11 +302,12 @@ def test_http_port_zero_without_token_reaches_serve(
     monkeypatch.setattr(bot_module, "_serve", fake_serve)
     assert (
         bot_module.main(
-            ["--http-port", "0", "--http-host", "10.0.0.1"]
+            ["--http-port", str(port), "--http-host", "10.0.0.1"]
         )
         == 0
     )
-    assert captured["http_port"] == 0
+    assert captured["http_port"] == port
+    assert captured["settings"].trigger_port == port
     assert captured["settings"].trigger_host == "10.0.0.1"
 
 
@@ -315,6 +317,36 @@ def _free_port() -> int:
     port = int(sock.getsockname()[1])
     sock.close()
     return port
+
+
+@pytest.mark.parametrize(
+    ("job_status", "http_status"),
+    [("locked", 409), ("delivery_failed", 502), ("commit_failed", 500)],
+)
+def test_http_trigger_reports_failed_job_status(monkeypatch, settings, job_status, http_status) -> None:
+    port = _free_port()
+    configured = replace(settings, trigger_port=port, trigger_token="test-token")
+
+    async def run_once(*args, **kwargs):
+        return push.JobResult(status=job_status)
+
+    monkeypatch.setattr(push, "run_once", run_once)
+
+    async def scenario():
+        trigger = HttpTrigger(configured)
+        await trigger.start()
+        try:
+            async with httpx.AsyncClient() as http:
+                return await http.post(
+                    f"http://127.0.0.1:{port}/trigger",
+                    headers={"Authorization": "Bearer test-token"},
+                )
+        finally:
+            await trigger.stop()
+
+    response = asyncio.run(scenario())
+    assert response.status_code == http_status
+    assert response.json() == {"ok": False, "status": job_status}
 
 
 def test_http_trigger_bearer(tmp_path: Path, settings) -> None:

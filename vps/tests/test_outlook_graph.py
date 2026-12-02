@@ -12,11 +12,17 @@ import pytest
 
 from mailbrief.sources.base import SourceError
 from mailbrief.sources.outlook_graph import (
+    GRAPH_BASE,
     MAX_BODY_CHARS,
+    MAX_PAGES,
     PREFER,
     SELECT,
     OutlookGraphSource,
 )
+
+INBOX_NEXT = "https://graph.microsoft.com/inbox-delta-2"
+JUNK_NEXT = "https://graph.microsoft.com/junk-delta-2"
+REBUILT_INBOX = "https://graph.microsoft.com/rebuilt-inbox"
 
 
 def _message(
@@ -51,11 +57,13 @@ def _source(
     *,
     token: Any = "token",
     clock=lambda: 1000.0,
+    base_url=GRAPH_BASE,
 ) -> OutlookGraphSource:
     provider = token if callable(token) else (lambda: token)
     return OutlookGraphSource(
         provider,
         http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        base_url=base_url,
         clock=clock,
     )
 
@@ -64,7 +72,7 @@ def _run(coro):
     return asyncio.run(coro)
 
 
-def test_first_run_initializes_both_folders_with_id_only_and_no_filter() -> None:
+def test_first_run_initializes_both_folders_with_full_projection() -> None:
     requests: list[httpx.Request] = []
 
     async def handler(request: httpx.Request) -> httpx.Response:
@@ -95,6 +103,10 @@ def test_first_run_initializes_both_folders_with_id_only_and_no_filter() -> None
                     "@odata.deltaLink": "https://graph.microsoft.com/v1.0/junk-delta-1",
                 },
             )
+        if path == "/v1.0/inbox-delta-1":
+            return httpx.Response(200, json={"value": [_message()], "@odata.deltaLink": INBOX_NEXT})
+        if path == "/v1.0/junk-delta-1":
+            return httpx.Response(200, json={"value": [], "@odata.deltaLink": JUNK_NEXT})
         raise AssertionError(f"unexpected request: {request.url}")
 
     result = _run(_source(handler).fetch(None))
@@ -110,9 +122,12 @@ def test_first_run_initializes_both_folders_with_id_only_and_no_filter() -> None
     junk_init = requests[2]
     for init_req in (inbox_init, junk_init):
         assert init_req.url.params["changeType"] == "created"
-        assert init_req.url.params["$select"] == "id"
+        assert init_req.url.params["$select"] == SELECT
         assert "$filter" not in init_req.url.params
         assert "+" not in init_req.url.query.decode("ascii")
+
+    second = _run(_source(handler).fetch(result.next_cursor))
+    assert [(item.subject, item.body_text) for item in second.items] == [("Hello", "body text")]
 
 
 def test_incremental_fetches_both_folders_and_repeats_prefer() -> None:
@@ -182,7 +197,7 @@ def test_legacy_string_cursor_runs_inbox_incremental_and_initializes_junk() -> N
                 },
             )
         if request.url.path == "/v1.0/me/mailFolders/junkemail/messages/delta":
-            assert request.url.params["$select"] == "id"
+            assert request.url.params["$select"] == SELECT
             assert "$filter" not in request.url.params
             return httpx.Response(
                 200,
@@ -368,7 +383,7 @@ def test_missing_internet_message_id_fallback_is_deterministic() -> None:
     assert first.items[0].subject == "MailBrief Outlook incremental test 03:30"
 
 
-def test_attachment_names_and_inline_only_filtered_in_incremental_path() -> None:
+def test_attachment_pagination_filters_inline_and_tolerates_missing_messages() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         if "graph-%3Cm1%40example.com%3E/attachments" in url:
@@ -378,14 +393,14 @@ def test_attachment_names_and_inline_only_filtered_in_incremental_path() -> None
                     "value": [
                         {"name": "report.pdf", "isInline": False},
                         {"name": "logo.png", "isInline": True},
-                    ]
+                    ],
+                    "@odata.nextLink": "https://graph.microsoft.com/attachments-page-2",
                 },
             )
+        if request.url.path == "/attachments-page-2":
+            return httpx.Response(200, json={"value": [{"name": "notes.txt"}]})
         if "graph-%3Cj1%40example.com%3E/attachments" in url:
-            return httpx.Response(
-                200,
-                json={"value": [{"name": "pixel.png", "isInline": True}]},
-            )
+            return httpx.Response(404)
         if url == "https://graph.microsoft.com/inbox-delta":
             return httpx.Response(
                 200,
@@ -410,7 +425,7 @@ def test_attachment_names_and_inline_only_filtered_in_incremental_path() -> None
     assert inbox_item.from_addr == "sender@example.com"
     assert inbox_item.to_addrs == ("to@example.com",)
     assert inbox_item.body_text == "body text"
-    assert inbox_item.attachment_names == ("report.pdf",)
+    assert inbox_item.attachment_names == ("report.pdf", "notes.txt")
     assert inbox_item.has_attachments is True
     assert junk_item.attachment_names == ()
     assert junk_item.has_attachments is False
@@ -423,11 +438,11 @@ def test_html_body_is_marked_as_html() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         if "junk" in str(request.url):
             return httpx.Response(
-                200, json={"value": [], "@odata.deltaLink": "junk-delta-2"}
+                200, json={"value": [], "@odata.deltaLink": JUNK_NEXT}
             )
         return httpx.Response(
             200,
-            json={"value": [message], "@odata.deltaLink": "inbox-delta-2"},
+            json={"value": [message], "@odata.deltaLink": INBOX_NEXT},
         )
 
     result = _run(_source(handler).fetch(_cursor()))
@@ -483,12 +498,12 @@ def test_oversized_body_content_is_truncated_and_flagged() -> None:
                 200,
                 json={
                     "value": [oversized, small],
-                    "@odata.deltaLink": "inbox-delta-2",
+                    "@odata.deltaLink": INBOX_NEXT,
                 },
             )
         if url == "https://graph.microsoft.com/junk-delta":
             return httpx.Response(
-                200, json={"value": [], "@odata.deltaLink": "junk-delta-2"}
+                200, json={"value": [], "@odata.deltaLink": JUNK_NEXT}
             )
         raise AssertionError(f"unexpected request: {url}")
 
@@ -511,11 +526,11 @@ def test_token_provider_runs_in_worker_thread() -> None:
         url = str(request.url)
         if url == "https://graph.microsoft.com/inbox-delta":
             return httpx.Response(
-                200, json={"value": [], "@odata.deltaLink": "inbox-delta-2"}
+                200, json={"value": [], "@odata.deltaLink": INBOX_NEXT}
             )
         if url == "https://graph.microsoft.com/junk-delta":
             return httpx.Response(
-                200, json={"value": [], "@odata.deltaLink": "junk-delta-2"}
+                200, json={"value": [], "@odata.deltaLink": JUNK_NEXT}
             )
         raise AssertionError(f"unexpected request: {url}")
 
@@ -543,12 +558,12 @@ def test_410_without_last_sync_uses_24h_fallback_window() -> None:
                         _message("<old@example.com>", received=_iso(old)),
                         _message("<recent@example.com>", received=_iso(recent)),
                     ],
-                    "@odata.deltaLink": "rebuilt-inbox",
+                    "@odata.deltaLink": REBUILT_INBOX,
                 },
             )
         if url == "https://graph.microsoft.com/junk-delta":
             return httpx.Response(
-                200, json={"value": [], "@odata.deltaLink": "junk-delta-2"}
+                200, json={"value": [], "@odata.deltaLink": JUNK_NEXT}
             )
         raise AssertionError(f"unexpected request: {url}")
 
@@ -570,11 +585,11 @@ def test_known_messages_skip_before_cap_and_progress_next_round() -> None:
         if url == "https://graph.microsoft.com/inbox-delta":
             return httpx.Response(
                 200,
-                json={"value": rows, "@odata.deltaLink": "inbox-delta-2"},
+                json={"value": rows, "@odata.deltaLink": INBOX_NEXT},
             )
         if url == "https://graph.microsoft.com/junk-delta":
             return httpx.Response(
-                200, json={"value": [], "@odata.deltaLink": "junk-delta-2"}
+                200, json={"value": [], "@odata.deltaLink": JUNK_NEXT}
             )
         raise AssertionError(f"unexpected request: {url}")
 
@@ -605,8 +620,8 @@ def test_known_messages_skip_before_cap_and_progress_next_round() -> None:
         "<m9@example.com>",
     ]
     assert json.loads(second.next_cursor or "") == {
-        "inbox": "inbox-delta-2",
-        "junk": "junk-delta-2",
+        "inbox": INBOX_NEXT,
+        "junk": JUNK_NEXT,
     }
 
 
@@ -620,11 +635,11 @@ def test_known_message_skips_attachment_fetch() -> None:
         if url == "https://graph.microsoft.com/inbox-delta":
             return httpx.Response(
                 200,
-                json={"value": [message], "@odata.deltaLink": "inbox-delta-2"},
+                json={"value": [message], "@odata.deltaLink": INBOX_NEXT},
             )
         if url == "https://graph.microsoft.com/junk-delta":
             return httpx.Response(
-                200, json={"value": [], "@odata.deltaLink": "junk-delta-2"}
+                200, json={"value": [], "@odata.deltaLink": JUNK_NEXT}
             )
         raise AssertionError(f"unexpected request: {url}")
 
@@ -635,7 +650,7 @@ def test_known_message_skips_attachment_fetch() -> None:
         )
     )
     assert result.items == ()
-    assert json.loads(result.next_cursor or "")["inbox"] == "inbox-delta-2"
+    assert json.loads(result.next_cursor or "")["inbox"] == INBOX_NEXT
 
 
 def test_410_rebuild_with_known_prefix_still_advances_cursor() -> None:
@@ -649,11 +664,11 @@ def test_410_rebuild_with_known_prefix_still_advances_cursor() -> None:
         if request.url.path == "/v1.0/me/mailFolders/inbox/messages/delta":
             return httpx.Response(
                 200,
-                json={"value": rows, "@odata.deltaLink": "rebuilt-inbox"},
+                json={"value": rows, "@odata.deltaLink": REBUILT_INBOX},
             )
         if url == "https://graph.microsoft.com/junk-delta":
             return httpx.Response(
-                200, json={"value": [], "@odata.deltaLink": "junk-delta-2"}
+                200, json={"value": [], "@odata.deltaLink": JUNK_NEXT}
             )
         raise AssertionError(f"unexpected request: {url}")
 
@@ -671,8 +686,8 @@ def test_410_rebuild_with_known_prefix_still_advances_cursor() -> None:
         "<r9@example.com>",
     ]
     assert json.loads(result.next_cursor or "") == {
-        "inbox": "rebuilt-inbox",
-        "junk": "junk-delta-2",
+        "inbox": REBUILT_INBOX,
+        "junk": JUNK_NEXT,
     }
 
 
@@ -684,11 +699,11 @@ def test_max_items_caps_single_page_and_withholds_partial_cursor() -> None:
         if url == "https://graph.microsoft.com/inbox-delta":
             return httpx.Response(
                 200,
-                json={"value": rows, "@odata.deltaLink": "inbox-delta-2"},
+                json={"value": rows, "@odata.deltaLink": INBOX_NEXT},
             )
         if url == "https://graph.microsoft.com/junk-delta":
             return httpx.Response(
-                200, json={"value": [], "@odata.deltaLink": "junk-delta-2"}
+                200, json={"value": [], "@odata.deltaLink": JUNK_NEXT}
             )
         raise AssertionError(f"unexpected request: {url}")
 
@@ -723,12 +738,12 @@ def test_max_items_stops_mid_second_page_without_delta_link() -> None:
                 200,
                 json={
                     "value": page_two,
-                    "@odata.deltaLink": "inbox-delta-2",
+                    "@odata.deltaLink": INBOX_NEXT,
                 },
             )
         if url == "https://graph.microsoft.com/junk-delta":
             return httpx.Response(
-                200, json={"value": [], "@odata.deltaLink": "junk-delta-2"}
+                200, json={"value": [], "@odata.deltaLink": JUNK_NEXT}
             )
         raise AssertionError(f"unexpected request: {url}")
 
@@ -758,17 +773,88 @@ def test_max_items_exactly_at_delta_link_advances_cursor() -> None:
         if url == "https://graph.microsoft.com/inbox-delta":
             return httpx.Response(
                 200,
-                json={"value": rows, "@odata.deltaLink": "inbox-delta-2"},
+                json={"value": rows, "@odata.deltaLink": INBOX_NEXT},
             )
         if url == "https://graph.microsoft.com/junk-delta":
             return httpx.Response(
-                200, json={"value": [], "@odata.deltaLink": "junk-delta-2"}
+                200, json={"value": [], "@odata.deltaLink": JUNK_NEXT}
             )
         raise AssertionError(f"unexpected request: {url}")
 
     result = _run(_source(handler).fetch(_cursor(), max_items=3))
     assert len(result.items) == 3
     assert json.loads(result.next_cursor or "") == {
-        "inbox": "inbox-delta-2",
-        "junk": "junk-delta-2",
+        "inbox": INBOX_NEXT,
+        "junk": JUNK_NEXT,
     }
+
+
+def test_incremental_page_without_links_does_not_advance_the_cursor() -> None:
+    def handler(request):
+        if request.url.path == "/inbox-delta":
+            return httpx.Response(200, json={"value": [_message()]})
+        return httpx.Response(200, json={"value": [], "@odata.deltaLink": JUNK_NEXT})
+
+    result = _run(_source(handler).fetch(_cursor()))
+    assert len(result.items) == 1
+    assert result.next_cursor is None
+
+
+@pytest.mark.parametrize(
+    ("field", "link"),
+    [
+        ("@odata.nextLink", "https://foreign.example/page"),
+        ("@odata.deltaLink", "http://graph.microsoft.com/page"),
+        ("@odata.deltaLink", "/relative"),
+        ("@odata.nextLink", "https://graph.microsoft.com@foreign.example/page"),
+        ("cursor", "https://foreign.example/cursor"),
+    ],
+)
+def test_untrusted_pagination_links_are_rejected(field, link) -> None:
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.host)
+        return httpx.Response(200, json={"value": [], field: link})
+
+    cursor = _cursor(link) if field == "cursor" else _cursor()
+    with pytest.raises(SourceError, match="invalid_pagination_link"):
+        _run(_source(handler).fetch(cursor))
+    assert calls == ([] if field == "cursor" else ["graph.microsoft.com"])
+
+
+@pytest.mark.parametrize("port", [8181, 8182])
+def test_http_links_require_the_configured_test_origin(port) -> None:
+    base = "http://127.0.0.1:8181"
+
+    def handler(request):
+        assert request.url.port == 8181
+        if request.url.path.endswith("/delta"):
+            return httpx.Response(200, json={"@odata.nextLink": f"http://127.0.0.1:{port}/page"})
+        return httpx.Response(200, json={"@odata.deltaLink": f"{base}/cursor"})
+
+    source = _source(handler, base_url=base)
+    if port == 8181:
+        assert json.loads(_run(source.fetch(None)).next_cursor) == {
+            "inbox": f"{base}/cursor", "junk": f"{base}/cursor",
+        }
+    else:
+        with pytest.raises(SourceError, match="invalid_pagination_link"):
+            _run(source.fetch(None))
+
+
+@pytest.mark.parametrize("attachments", [False, True])
+def test_pagination_stops_at_page_limit(attachments) -> None:
+    page_requests = []
+    link = "https://graph.microsoft.com/page"
+
+    def handler(request):
+        if attachments and request.url.path == "/inbox-delta":
+            return httpx.Response(200, json={"value": [_message(has_attachments=True)]})
+        page_requests.append(request.url.path)
+        return httpx.Response(200, json={"@odata.nextLink": link})
+
+    reason = "attachment_page_limit" if attachments else "delta_page_limit"
+    with pytest.raises(SourceError, match=reason):
+        _run(_source(handler).fetch(_cursor()))
+    assert len(page_requests) == MAX_PAGES

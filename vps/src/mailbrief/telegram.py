@@ -5,9 +5,8 @@ PRD §3.2 F2.4:
   module sends `parse_mode="HTML"` and never uses Markdown;
 - chunks are sent sequentially; a delivery only succeeds after every chunk
   has returned 200 (the pipeline commits to local SQLite only then);
-- if a chunk is rejected with HTTP 400, the tags are stripped from that exact
-  chunk and it is resent once without `parse_mode`; any second failure aborts
-  the delivery;
+- HTTP 429 is retried twice at most; HTTP 400 HTML parsing errors retry the
+  same chunk in plain text;
 - no message text or bot token is logged.
 
 The client is a thin `httpx.AsyncClient` wrapper (no Telegram framework), so
@@ -16,6 +15,7 @@ the resident bot stays small.
 
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 import re
@@ -30,6 +30,7 @@ logger = logging.getLogger(__name__)
 
 CHUNK_LIMIT = 3500
 _TAG_RE = re.compile(r"<[^>]+>")
+_HTML_ERROR_RE = re.compile(r"can't parse entities|can't find end of .*entity", re.I)
 
 
 class TelegramError(RuntimeError):
@@ -123,22 +124,30 @@ class TelegramClient:
         return raw
 
     async def _post(
-        self, method: str, payload: dict[str, Any]
-    ) -> tuple[int, dict[str, Any]]:
-        try:
-            response = await self._client.post(self._url(method), json=payload)
-        except httpx.HTTPError as exc:
-            raise TelegramError("telegram_transport_error") from exc
-        try:
-            data = response.json()
-        except ValueError:
-            data = {}
-        return response.status_code, data if isinstance(data, dict) else {}
-
-    @staticmethod
-    def _description(data: dict[str, Any]) -> str:
-        value = data.get("description")
-        return str(value)[:200] if value else "telegram_error"
+        self, method: str, payload: dict[str, Any], *, timeout: float | None = None
+    ) -> tuple[int, dict[str, Any] | None]:
+        request_options = {} if timeout is None else {"timeout": timeout}
+        for attempt in range(3):
+            try:
+                response = await self._client.post(
+                    self._url(method), json=payload, **request_options
+                )
+            except httpx.HTTPError as exc:
+                raise TelegramError("telegram_transport_error") from exc
+            try:
+                data = response.json()
+            except ValueError:
+                data = None
+            else:
+                if not isinstance(data, dict):
+                    data = {}
+            status = response.status_code
+            if status != 429 or attempt == 2:
+                return status, data
+            parameters = (data or {}).get("parameters")
+            retry_after = parameters.get("retry_after") if isinstance(parameters, dict) else None
+            delay = retry_after if type(retry_after) is int and retry_after >= 0 else 1
+            await asyncio.sleep(min(delay, 15))
 
     async def send_message(
         self,
@@ -147,6 +156,9 @@ class TelegramClient:
         chat_id: str | int | None = None,
         parse_mode: str | None = "HTML",
     ) -> SendResult:
+        visible = strip_html_tags(text) if parse_mode == "HTML" else text
+        if not visible.strip():
+            raise TelegramError("telegram_empty_chunk")
         payload: dict[str, Any] = {
             "chat_id": self._chat_id() if chat_id is None else chat_id,
             "text": text,
@@ -155,10 +167,15 @@ class TelegramClient:
         if parse_mode:
             payload["parse_mode"] = parse_mode
         status, data = await self._post("sendMessage", payload)
+        data = data or {}
         if status == 200 and data.get("ok") is True:
             return SendResult(status=200)
         if status == 200:
             raise TelegramError("telegram_not_ok", status=200)
+        description = data.get("description")
+        if status == 400 and parse_mode == "HTML" and isinstance(description, str):
+            if _HTML_ERROR_RE.search(description):
+                raise TelegramError("telegram_html_parse_error", status=400)
         raise TelegramError(f"telegram_http_{status}", status=status)
 
     async def send_html_chunk(
@@ -171,7 +188,7 @@ class TelegramClient:
             )
             return result
         except TelegramError as exc:
-            if exc.status != 400:
+            if exc.reason != "telegram_html_parse_error":
                 logger.warning(
                     "telegram: chunk failed chars=%d status=%s", len(text), exc.status
                 )
@@ -198,6 +215,8 @@ class TelegramClient:
         results: list[SendResult] = []
         total = len(chunks)
         for index, chunk in enumerate(chunks, start=1):
+            if not strip_html_tags(chunk).strip():
+                continue
             if not _fits(chunk, CHUNK_LIMIT):
                 raise TelegramError("telegram_chunk_too_large", status=None)
             logger.info("telegram: sending chunk=%d/%d", index, total)
@@ -214,6 +233,8 @@ class TelegramClient:
         results: list[SendResult] = []
         chunks = split_plain_text(strip_html_tags(text), limit)
         for chunk in chunks:
+            if not chunk.strip():
+                continue
             results.append(
                 await self.send_message(chunk, chat_id=chat_id, parse_mode=None)
             )
@@ -227,21 +248,12 @@ class TelegramClient:
             "timeout": timeout,
             "allowed_updates": ["message"],
         }
-        try:
-            response = await self._client.post(
-                self._url("getUpdates"),
-                json=payload,
-                timeout=httpx.Timeout(max(timeout + 10, 15)),
-            )
-        except httpx.HTTPError as exc:
-            raise TelegramError("telegram_transport_error") from exc
-        try:
-            data = response.json()
-        except ValueError as exc:
-            raise TelegramError("telegram_response_not_json") from exc
-        if response.status_code != 200 or not isinstance(data, dict) or data.get("ok") is not True:
+        status, data = await self._post("getUpdates", payload, timeout=max(timeout + 10, 15))
+        if data is None and status == 200:
+            raise TelegramError("telegram_response_not_json")
+        if status != 200 or not data or data.get("ok") is not True:
             raise TelegramError(
-                f"telegram_http_{response.status_code}", status=response.status_code
+                f"telegram_http_{status}", status=status
             )
         result = data.get("result")
         if not isinstance(result, list):

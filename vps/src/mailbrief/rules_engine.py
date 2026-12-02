@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 import yaml
 
@@ -80,7 +80,11 @@ class Rules:
         return self.storm_annotation.format(count=count)
 
 
-def _patterns(values: Iterable[str], where: str) -> tuple[re.Pattern[str], ...]:
+def _patterns(values: Any, where: str) -> tuple[re.Pattern[str], ...]:
+    if values is None:
+        return ()
+    if not isinstance(values, list):
+        raise RuleLoadError(f"{where}: must be a list")
     compiled: list[re.Pattern[str]] = []
     for value in values:
         if not isinstance(value, str) or not value:
@@ -92,9 +96,13 @@ def _patterns(values: Iterable[str], where: str) -> tuple[re.Pattern[str], ...]:
     return tuple(compiled)
 
 
-def _keywords(values: Iterable[str], where: str) -> tuple[str, ...]:
+def _keywords(values: Any, where: str) -> tuple[str, ...]:
+    if values is None:
+        return ()
+    if not isinstance(values, list):
+        raise RuleLoadError(f"{where}: must be a list")
     result: list[str] = []
-    for value in values or ():
+    for value in values:
         if not isinstance(value, str) or not value:
             raise RuleLoadError(f"{where}: non-string keyword")
         result.append(value)
@@ -102,17 +110,17 @@ def _keywords(values: Iterable[str], where: str) -> tuple[str, ...]:
 
 
 def _match_rules(block: Any, where: str) -> MatchRules:
-    if not isinstance(block, dict):
-        raise RuleLoadError(f"{where}: must be a mapping")
+    if not isinstance(block, dict) or not block:
+        raise RuleLoadError(f"{where}: must be a non-empty mapping")
     return MatchRules(
-        sender=_patterns(block.get("sender_patterns") or (), f"{where}.sender_patterns"),
-        domain=_patterns(block.get("domain_patterns") or (), f"{where}.domain_patterns"),
+        sender=_patterns(block.get("sender_patterns"), f"{where}.sender_patterns"),
+        domain=_patterns(block.get("domain_patterns"), f"{where}.domain_patterns"),
         subject_patterns=_patterns(
-            block.get("subject_patterns") or (), f"{where}.subject_patterns"
+            block.get("subject_patterns"), f"{where}.subject_patterns"
         ),
-        body_patterns=_patterns(block.get("body_patterns") or (), f"{where}.body_patterns"),
-        subject_keywords=_keywords(block.get("subject_keywords") or (), f"{where}.subject_keywords"),
-        body_keywords=_keywords(block.get("body_keywords") or (), f"{where}.body_keywords"),
+        body_patterns=_patterns(block.get("body_patterns"), f"{where}.body_patterns"),
+        subject_keywords=_keywords(block.get("subject_keywords"), f"{where}.subject_keywords"),
+        body_keywords=_keywords(block.get("body_keywords"), f"{where}.body_keywords"),
     )
 
 
@@ -130,16 +138,18 @@ def parse_rules(document: Any) -> Rules:
         categories.append(
             RedactionCategory(
                 name=name,
-                patterns=_patterns(block.get("patterns") or (), f"redaction.{name}.patterns"),
+                patterns=_patterns(block.get("patterns"), f"redaction.{name}.patterns"),
             )
         )
     url_pattern = redaction.get("url_param_pattern")
-    if not isinstance(url_pattern, str) or "value" not in url_pattern:
-        raise RuleLoadError("redaction.url_param_pattern must define a named 'value' group")
+    if not isinstance(url_pattern, str):
+        raise RuleLoadError("redaction.url_param_pattern must be a string")
     try:
         url_compiled = re.compile(url_pattern, re.IGNORECASE)
     except re.error as exc:
         raise RuleLoadError(f"redaction.url_param_pattern invalid: {exc}") from exc
+    if "value" not in url_compiled.groupindex:
+        raise RuleLoadError("redaction.url_param_pattern must define a named 'value' group")
 
     budget = document.get("budget") or {}
     folding = document.get("folding") or {}
@@ -159,11 +169,15 @@ def parse_rules(document: Any) -> Rules:
     annotation = folding.get("storm_annotation")
     if not isinstance(annotation, str) or "{count}" not in annotation:
         raise RuleLoadError("folding.storm_annotation must contain {count}")
+    try:
+        annotation.format(count=1)
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
+        raise RuleLoadError("folding.storm_annotation must format with count") from exc
 
     return Rules(
         version=int(document.get("version", 1)),
-        noise=_match_rules(document.get("noise") or {}, "noise"),
-        privacy=_match_rules(document.get("privacy") or {}, "privacy"),
+        noise=_match_rules(document.get("noise"), "noise"),
+        privacy=_match_rules(document.get("privacy"), "privacy"),
         redaction=tuple(categories),
         url_param_pattern=url_compiled,
         url_secret_category=str(redaction.get("url_secret_category", "SECRET")),
@@ -209,17 +223,17 @@ class RulesStore:
 def classify_with_reason(
     rules: Rules, from_addr: str, subject: str, body: str
 ) -> tuple[str | None, str | None]:
-    """Return ('noise'|'privacy'|None, match_reason). L1 is evaluated before L2."""
-    noise_reason = rules.noise.matched_reason(from_addr, subject, body)
-    if noise_reason is not None:
-        return "noise", noise_reason
+    """Return ('noise'|'privacy'|None, match_reason). L2 is evaluated before L1."""
     privacy_reason = rules.privacy.matched_reason(from_addr, subject, body)
     if privacy_reason is not None:
         return "privacy", privacy_reason
+    noise_reason = rules.noise.matched_reason(from_addr, subject, body)
+    if noise_reason is not None:
+        return "noise", noise_reason
     return None, None
 
 
 def classify(rules: Rules, from_addr: str, subject: str, body: str) -> str | None:
-    """Return 'noise', 'privacy' or None. L1 is evaluated before L2."""
+    """Return 'noise', 'privacy' or None. L2 is evaluated before L1."""
     label, _reason = classify_with_reason(rules, from_addr, subject, body)
     return label

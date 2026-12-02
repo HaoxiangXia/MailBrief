@@ -30,8 +30,8 @@ class LLMResult(BaseModel):
     category: Literal["action_required", "important", "info"]
     action_needed: StrictBool
     summary_points: list[str] = Field(min_length=1, max_length=3)
-    action_item: str | None = None
-    deadline: str | None = None
+    action_item: str | None = Field(default=None, max_length=300)
+    deadline: str | None = Field(default=None, max_length=120)
 
     @field_validator("summary_points")
     @classmethod
@@ -91,7 +91,7 @@ class ActionChecklistItem(BaseModel):
     model_config = _VALIDATION
 
     task: str = Field(min_length=1, max_length=300)
-    deadline: str | None = None
+    deadline: str | None = Field(default=None, max_length=120)
     ref: str = Field(default="", max_length=200)
 
     @field_validator("deadline")

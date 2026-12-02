@@ -18,6 +18,7 @@ from pathlib import Path
 
 from .config import ConfigError, PACKAGE_ROOT, Settings, _env
 from .llm import LLMError
+from .lock import LockError, ProcessLock
 from .pipeline import Pipeline
 from .push import JobResult, build_sources, run_once
 from .rules_engine import RuleLoadError
@@ -35,6 +36,13 @@ EXIT_DELIVERY = 4
 EXIT_COMMIT = 5
 
 
+def _positive_limit(value: str) -> int:
+    limit = int(value)
+    if limit <= 0:
+        raise argparse.ArgumentTypeError("--limit must be positive")
+    return limit
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="mailbrief")
     parser.add_argument(
@@ -43,7 +51,7 @@ def _parser() -> argparse.ArgumentParser:
         help="run one push job (cron/manual entrypoint)",
     )
     parser.add_argument("--trigger", choices=("cron", "manual"), default="cron")
-    parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--limit", type=_positive_limit, default=None)
     parser.add_argument("--briefing-id", default=None)
     parser.add_argument(
         "--dry-run",
@@ -53,7 +61,7 @@ def _parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command")
     run = sub.add_parser("run", help="run one push job")
     run.add_argument("--trigger", choices=("cron", "manual"), default="cron")
-    run.add_argument("--limit", type=int, default=None)
+    run.add_argument("--limit", type=_positive_limit, default=None)
     run.add_argument("--briefing-id", default=None)
     run.add_argument("--dry-run", action="store_true")
     sub.add_parser(
@@ -79,12 +87,18 @@ def _auth_outlook() -> int:
     token_raw = _env("OUTLOOK_TOKEN_PATH")
     token_path = Path(token_raw) if token_raw else data_dir / "outlook_token.json"
     authority = _env("OUTLOOK_AUTHORITY") or CONSUMERS_AUTHORITY
+    lock = ProcessLock(token_path.parent / "outlook-token.lock")
     try:
+        token_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if not lock.acquire():
+            return EXIT_LOCKED
         cache = OutlookTokenCache(client_id, token_path, authority=authority)
         cache.device_code_login()
-    except OutlookAuthRequired as exc:
+    except (LockError, OSError, OutlookAuthRequired) as exc:
         print(f"mailbrief: Outlook authorization failed: {exc}", file=sys.stderr)
         return EXIT_CONFIG
+    finally:
+        lock.release()
     print(f"mailbrief: Outlook token cached at {token_path}")
     return EXIT_OK
 
@@ -106,16 +120,24 @@ async def _run_dry(
     limit: int | None,
     briefing_id: str | None,
 ) -> int:
-    pipeline = Pipeline(settings, Storage(settings.db_path), build_sources(settings))
+    lock = ProcessLock(settings.lock_path)
     try:
-        stats = await pipeline.run(
-            trigger_type=trigger,  # type: ignore[arg-type]
-            delivery=None,
-            briefing_id=briefing_id,
-            limit=limit,
-        )
+        acquired = lock.acquire()
+    except LockError as exc:
+        raise ConfigError(str(exc)) from exc
+    if not acquired:
+        return EXIT_LOCKED
+    try:
+        sources = build_sources(settings)
+        async with Pipeline(settings, Storage(settings.db_path), sources) as pipeline:
+            stats = await pipeline.run(
+                trigger_type=trigger,
+                delivery=None,
+                briefing_id=briefing_id,
+                limit=limit,
+            )
     finally:
-        await pipeline.close()
+        lock.release()
     print(json.dumps(stats.as_dict(), ensure_ascii=False, sort_keys=True))
     return EXIT_OK
 

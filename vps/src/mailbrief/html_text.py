@@ -54,11 +54,10 @@ def _local_name(tag: object) -> str:
 
 
 def _drop(node: object) -> None:
-    parent = node.getparent()
-    if parent is None:
-        node.clear()
+    if node.getparent() is None:
+        node.clear(keep_tail=True)
     else:
-        parent.remove(node)
+        node.drop_tree()
 
 
 def _walk(node: object) -> str:

@@ -35,7 +35,9 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Iterable
 from zoneinfo import ZoneInfo
 
+from .html_text import normalize_text
 from .redaction import mask_privacy_subject
+from .telegram import strip_html_tags
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from .pipeline import BriefingDraft, DisplayItem
@@ -61,7 +63,7 @@ _ESC = html.escape
 
 
 def _esc(value: object) -> str:
-    return _ESC("" if value is None else str(value), quote=True)
+    return _ESC("" if value is None else normalize_text(str(value)), quote=True)
 
 
 def _units(text: str) -> int:
@@ -180,7 +182,7 @@ def split_html_balanced(text: str, limit: int = CHUNK_LIMIT) -> list[str]:
     if not text:
         return []
     if _fits(text, limit):
-        return [text]
+        return [text] if strip_html_tags(text).strip() else []
 
     chunks: list[str] = []
     open_tags: list[str] = []  # tags open at the current cursor
@@ -205,7 +207,7 @@ def split_html_balanced(text: str, limit: int = CHUNK_LIMIT) -> list[str]:
     def flush() -> None:
         nonlocal current, chunk_base
         chunk = prefix() + "".join(current) + closers(open_tags)
-        if chunk:
+        if strip_html_tags(chunk).strip():
             chunks.append(chunk)
         chunk_base = list(open_tags)
         current = []
@@ -557,14 +559,12 @@ class BriefingRenderer:
 
         def emit(text: str) -> None:
             """Append one or more non-empty, balanced chunks."""
-            if not text:
+            if not strip_html_tags(text).strip():
                 return
             if _fits(text, limit):
                 chunks.append(text)
             else:
-                chunks.extend(
-                    piece for piece in split_html_balanced(text, limit) if piece
-                )
+                chunks.extend(split_html_balanced(text, limit))
 
         # Header, source errors, overview and checklist form the preamble; it
         # is split before any section header is attached. Keeping the last

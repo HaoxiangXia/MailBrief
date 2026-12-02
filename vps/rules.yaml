@@ -5,7 +5,7 @@
 # All patterns are case-insensitive Python regular expressions unless noted.
 # Keywords are literal substrings, matched case-insensitively.
 #
-# Order is meaningful: L1 noise is evaluated before L2 privacy. Pattern order
+# Order is meaningful: L2 privacy is evaluated before L1 noise. Pattern order
 # in `redaction.categories` is the tie-breaker for overlapping L3 entities
 # (ID before CARD because an 18-digit Chinese ID is also a digit run).
 
@@ -29,7 +29,6 @@ noise:
     - '折扣'
     - '广告'
   body_keywords:
-    - 'unsubscribe'
     - '退订'
     - '优惠券'
     - '限时优惠'
