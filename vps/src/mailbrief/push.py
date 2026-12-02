@@ -121,13 +121,7 @@ async def run_once(
     finally:
         lock.release()
 
-    if stats.alert_suppressed:
-        return JobResult(status="ok", stats=stats)
-    # A selected batch is never silent, including a pure-noise round: the
-    # pipeline delivers and commits it, so `committed` below reports ok.
-    if stats.total == 0 and not stats.source_errors:
-        return JobResult(status="ok", stats=stats)
-    if stats.committed:
+    if stats.alert_suppressed or stats.committed:
         return JobResult(status="ok", stats=stats)
     if stats.delivered:
         return JobResult(

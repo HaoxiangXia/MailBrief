@@ -110,18 +110,19 @@ class Bot:
                 chat_id, f"⚠️ 已推送但本地提交失败：{result.error or 'unknown'}"
             )
             return
-        if stats is None or (stats.total == 0 and not stats.source_errors):
+        if stats is None:
             await self._reply(chat_id, "📭 暂无待处理邮件")
             return
         if stats.alert_suppressed:
             await self._reply(chat_id, "ℹ️ 同类同步异常仍在冷却期内，未重复推送")
             return
-        if stats.total == 0 and stats.source_errors:
-            await self._reply(
-                chat_id,
-                "⚠️ 同步源异常，已推送告警简报："
-                + "；".join(stats.source_errors),
-            )
+        if stats.total == 0:
+            if stats.source_errors:
+                await self._reply(
+                    chat_id,
+                    "⚠️ 同步源异常，已推送告警简报："
+                    + "；".join(stats.source_errors),
+                )
             return
         await self._reply(
             chat_id,

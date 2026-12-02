@@ -391,6 +391,8 @@ class Pipeline:
 
     @staticmethod
     def _empty_overview(stats: RunStats) -> str:
+        if stats.total == 0:
+            return "本轮没有新邮件。"
         if stats.noise > 0 and stats.privacy == 0 and stats.failed == 0:
             return f"本轮无重点新邮件，已过滤 {stats.noise} 封噪音邮件。"
         text = "本轮无重点新邮件"
@@ -707,15 +709,11 @@ class Pipeline:
         fingerprint = self._fingerprint(stats)
 
         if not selected:
-            if not stats.source_errors:
-                if delivery is not None:
-                    self.storage.save_cursors(cursors)
+            if delivery is None:
                 return stats
             # A run with only source errors is an alert; repeat alerts with an
             # unchanged fingerprint are suppressed inside the cooldown.
-            if delivery is None:
-                return stats
-            if not self._alert_due(fingerprint, now):
+            if stats.source_errors and not self._alert_due(fingerprint, now):
                 stats.alert_suppressed = True
                 # Healthy sources still need their cursors persisted; only the
                 # alert itself is suppressed.
@@ -733,13 +731,15 @@ class Pipeline:
                 noise_skipped_count=0,
                 failed_count=0,
                 source_errors=list(stats.source_errors),
+                overview="" if stats.source_errors else self._empty_overview(stats),
                 display_timezone=self.settings.display_timezone,
             )
             receipt = await self._deliver(delivery, draft, stats)
             if receipt is None:
                 return stats
             stats.delivered = True
-            if self._commit(stats, [], cursors, receipt, trigger_type, now):
+            committed = self._commit(stats, [], cursors, receipt, trigger_type, now)
+            if committed and stats.source_errors:
                 self.storage.set_runtime_state(
                     ALERT_STATE_KEY, fingerprint, updated_at=now
                 )

@@ -15,6 +15,7 @@ from mailbrief.pipeline import Pipeline, RunStats
 from mailbrief.sources.base import EmailItem, SourceError, SourceFetchResult
 from mailbrief.sources.imap_client import ImapSource
 from mailbrief.storage import BriefingRecord, Storage
+from mailbrief.telegram import TelegramError
 
 
 class FakeLLM:
@@ -160,6 +161,64 @@ def test_run_once_commits_without_worker(monkeypatch, settings, tmp_path) -> Non
         assert storage.get_cursor("outlook").cursor_value == "cursor-1"  # type: ignore[union-attr]
 
 
+@pytest.mark.parametrize(
+    ("status", "error", "exit_code"),
+    [
+        ("ok", None, 0),
+        ("delivery_failed", "telegram_unavailable", 4),
+        ("commit_failed", "storage_commit:IntegrityError", 5),
+    ],
+)
+def test_run_once_with_no_new_mail(
+    monkeypatch, settings, tmp_path, status, error, exit_code
+) -> None:
+    settings = _settings(settings, tmp_path)
+    source = FakeSource(items=())
+    telegram = FakeTelegram()
+    monkeypatch.setattr(push, "build_sources", lambda _settings: [source])
+    monkeypatch.setattr(push, "TelegramClient", lambda _settings: telegram)
+    monkeypatch.setattr(push, "Pipeline", functools.partial(Pipeline, llm=FakeLLM()))
+
+    if status == "delivery_failed":
+        async def fail_delivery(chunks):
+            assert "本轮没有新邮件。" in chunks[0]
+            raise TelegramError("telegram_unavailable")
+
+        monkeypatch.setattr(telegram, "send_chunks", fail_delivery)
+    if status == "commit_failed":
+        with Storage(settings.db_path) as storage:
+            storage.connection.execute(
+                """
+                CREATE TRIGGER reject_cursor BEFORE INSERT ON sync_cursors
+                BEGIN
+                    SELECT RAISE(ABORT, 'test cursor write failure');
+                END
+                """
+            )
+
+    result = asyncio.run(push.run_once(settings))
+
+    assert result.status == status
+    assert result.error == error
+    assert cli._exit_code(result) == exit_code
+    assert result.stats is not None and result.stats.total == 0
+    assert result.stats.delivered == (status != "delivery_failed")
+    assert result.stats.committed == (status == "ok")
+    if result.stats.delivered:
+        assert len(telegram.chunks) == 1
+        assert "本轮没有新邮件。" in telegram.chunks[0][0]
+    with Storage(settings.db_path) as storage:
+        briefing = storage.latest_briefing()
+        cursor = storage.get_cursor("outlook")
+        if status == "ok":
+            assert briefing is not None and briefing.total_count == 0
+            assert "本轮没有新邮件。" in briefing.content_text
+            assert cursor is not None and cursor.cursor_value == "cursor-1"
+        else:
+            assert briefing is None
+            assert cursor is None
+
+
 def test_run_once_delivers_source_error_alert_then_suppresses(
     monkeypatch, settings, tmp_path
 ) -> None:
@@ -183,6 +242,25 @@ def test_run_once_delivers_source_error_alert_then_suppresses(
     assert second.stats is not None
     assert second.stats.alert_suppressed is True
     assert len(telegram.chunks) == 1
+
+
+def test_bot_mail_sends_one_empty_briefing(monkeypatch, settings, tmp_path) -> None:
+    settings = _settings(settings, tmp_path)
+    source = FakeSource(items=())
+    telegram = FakeTelegram()
+    monkeypatch.setattr(push, "build_sources", lambda _settings: [source])
+    monkeypatch.setattr(push, "TelegramClient", lambda _settings: telegram)
+    monkeypatch.setattr(push, "Pipeline", functools.partial(Pipeline, llm=FakeLLM()))
+    bot = Bot(settings, telegram=telegram)
+
+    asyncio.run(bot._handle_mail(123))
+
+    assert len(telegram.chunks) == 1
+    assert "本轮没有新邮件。" in telegram.chunks[0][0]
+    assert telegram.plain == []
+    with Storage(settings.db_path) as storage:
+        briefing = storage.latest_briefing()
+        assert briefing is not None and briefing.trigger_type == "manual"
 
 
 def test_bot_mail_reports_source_error_instead_of_empty(monkeypatch, settings) -> None:

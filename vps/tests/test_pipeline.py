@@ -877,23 +877,26 @@ def test_delivery_exception_does_not_commit(settings, tmp_path) -> None:
         assert storage.get_cursor("outlook") is None
 
 
-def test_dry_run_processes_without_commit(settings, tmp_path) -> None:
+@pytest.mark.parametrize(
+    "items", [(_item("<one@example.com>"),), ()], ids=["with-mail", "empty"]
+)
+def test_dry_run_processes_without_commit(settings, tmp_path, items) -> None:
     db = tmp_path / "mailbrief.db"
-    source = FakeSource("outlook", items=(_item("<one@example.com>"),))
+    source = FakeSource("outlook", items=items)
     llm = FakeLLM()
     stats = _run(settings, db, [source], llm=llm, delivery=None)
-    assert stats.total == 1
-    assert stats.summarized == 1
+    assert stats.total == len(items)
+    assert stats.summarized == len(items)
     assert stats.delivered is False
     assert stats.committed is False
-    assert llm.calls
+    assert len(llm.calls) == len(items)
     with Storage(db) as storage:
         assert storage.latest_briefing() is None
         assert storage.get_cursor("outlook") is None
         assert storage.existing_message_ids(["<one@example.com>"]) == set()
 
 
-def test_first_run_with_no_items_saves_cursor_without_briefing(
+def test_first_run_with_no_items_delivers_briefing_and_saves_cursor(
     settings, tmp_path
 ) -> None:
     db = tmp_path / "mailbrief.db"
@@ -903,12 +906,18 @@ def test_first_run_with_no_items_saves_cursor_without_briefing(
         settings, db, [source], delivery=_collector_delivery(collector)
     )
     assert stats.total == 0
-    assert stats.delivered is False
-    assert collector.drafts == []
+    assert stats.delivered is True and stats.committed is True
+    assert len(collector.drafts) == 1
+    draft = collector.drafts[0]
+    assert draft.total_count == 0
+    assert draft.overview == "本轮没有新邮件。"
+    assert draft.items == []
     with Storage(db) as storage:
         cursor = storage.get_cursor("qq")
         assert cursor is not None and cursor.cursor_value == "latest-uid"
-        assert storage.latest_briefing() is None
+        briefing = storage.latest_briefing()
+        assert briefing is not None and briefing.id == draft.id
+        assert briefing.total_count == 0
 
 
 def test_source_failure_logs_warning(settings, tmp_path, caplog) -> None:

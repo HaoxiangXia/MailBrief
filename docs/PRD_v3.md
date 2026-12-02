@@ -41,7 +41,7 @@
 
 3. **每日 4 次稳定推送**：北京时间 10:00 / 14:00 / 18:00 / 22:00 各推送一轮；单轮最多处理 100 封新邮件，覆盖 4–12 小时窗口积压。
 
-4. **不静默、不误报**：纯噪音轮次也必须推送概览，证明系统存活；源异常或解析失败每轮立即提醒，不做静默冷却。
+4. **每轮反馈**：无新邮件且各源同步成功时推送「本轮没有新邮件。」，纯噪音轮次推送过滤概览。源异常或解析失败每轮立即提醒。
 
 5. **极低资源占用**：1GB 内存 VPS 上定时模式常驻 0MB（峰值 <80MB），Bot 常驻 <35MB；IMAP 严禁下载附件二进制。
 
@@ -85,7 +85,7 @@
 | VPS UTC（`Etc/UTC`）cron 表达式 | `0 2,6,10,14 * * *` |
 | 单轮上限 | `MAILBRIEF_MAX_EMAILS_PER_RUN=100` |
 | 告警冷却 | `MAILBRIEF_ALERT_COOLDOWN_SECONDS=0`（每轮有错立即提醒） |
-| 静默条件 | 仅 `total == 0` 且无 `source_errors` |
+| 无新邮件 | `total == 0` 且无 `source_errors` 时推送「本轮没有新邮件。」 |
 
 ---
 
@@ -198,6 +198,7 @@ Stage 2 任意异常（`LLMError`、解析/校验失败、超时）时：`logger
 
 `stats.summarized == 0` 时不调用任何 LLM，概览确定性生成：
 
+* 无新邮件且无源错误：`本轮没有新邮件。`
 * 纯噪音（`noise>0` 且 `privacy==failed==0`）：`本轮无重点新邮件，已过滤 {noise} 封噪音邮件。`
 * 其他：`本轮无重点新邮件`，按非零追加 `，隐私跳过 {p} 封` / `，解析失败 {f} 封` / `，噪音过滤 {noise} 封`，以 `。` 结尾。
 
@@ -235,7 +236,8 @@ Stage 2 任意异常（`LLMError`、解析/校验失败、超时）时：`logger
 ### 3.7 调度、告警与幂等
 
 * cron 行必须为 `0 2,6,10,14 * * *`（VPS UTC），注释说明它等于北京 10/14/18/22 点；旧 `*/30 23,0-15 * * *` 调度必须移除。
-* 纯噪音轮次（`total>0`、`summarized=privacy=failed=0`、`noise>0`）必须正常投递并提交，概览显示过滤数量；仅 `total==0` 且无 `source_errors` 时静默。
+* 无新邮件且无源错误时，推送「本轮没有新邮件。」，投递成功后在同一事务内写入简报记录和源游标。手动 `/mail` 触发时以该简报作为回复。
+* 纯噪音轮次（`total>0`、`summarized=privacy=failed=0`、`noise>0`）正常投递并提交，概览显示过滤数量。
 * `source_errors` 或 `failed>0` 时每轮立即提醒：`MAILBRIEF_ALERT_COOLDOWN_SECONDS=0` 关闭同指纹冷却；`failed` 走简报失败区。
 * 所有入口共享 `$MAILBRIEF_STATE_DIR/mailbrief.lock` 的 `fcntl.flock`，防 cron 与 `/mail` 重入。
 * `briefings.id` 形如 `YYYYMMDD_HHMMSS_<4位随机hex>`，防连按撞主键。
@@ -352,7 +354,7 @@ cron 与 systemd 都强制 `MAILBRIEF_STATE_DIR` 与 `MAILBRIEF_LOCK_PATH` 指�
 
 | 退出码 | 语义 |
 | --- | --- |
-| 0 | 成功（无新邮件、纯噪音轮次正常推送，或简报正常投递并提交） |
+| 0 | 成功（简报已投递并提交，或重复源告警处于冷却期） |
 | 2 | 配置 / 规则 / LLM 错误 |
 | 3 | 另一个运行持有锁 |
 | 4 | Telegram 投递失败，未提交 |
