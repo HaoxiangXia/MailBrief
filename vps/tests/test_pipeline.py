@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from mailbrief.briefing import BriefingRenderer
 from mailbrief.config import Settings
 from mailbrief.llm import BatchItemSummary, LLMError
 from mailbrief.models import ActionChecklistItem, BatchOverview, LLMResult
@@ -98,6 +99,8 @@ class FakeSource:
         uidvalidity: str | None = "7",
         error: str | None = None,
         delay: float = 0.0,
+        retry_items: dict[str, EmailItem | None] | None = None,
+        retry_error: str | None = None,
     ):
         self.account = account
         self.protocol = "graph_delta" if account == "outlook" else "imap_uid"
@@ -106,9 +109,12 @@ class FakeSource:
         self.uidvalidity = uidvalidity
         self.error = error
         self.delay = delay
+        self.retry_items = dict(retry_items or {})
+        self.retry_error = retry_error
         self.calls: list[tuple[str | None, str | None, int | None]] = []
         self.max_items_calls: list[int | None] = []
         self.known_message_id_calls: list[object] = []
+        self.retry_calls: list[str] = []
 
     async def fetch(
         self,
@@ -133,6 +139,12 @@ class FakeSource:
             uidvalidity=self.uidvalidity,
             last_sync_at=123,
         )
+
+    async def fetch_item(self, source_item_id: str):
+        self.retry_calls.append(source_item_id)
+        if self.retry_error:
+            raise SourceError(self.account, self.retry_error)
+        return self.retry_items.get(source_item_id)
 
 
 class Collector:
@@ -162,11 +174,13 @@ def _item(
     body: str = "body",
     is_truncated: bool = False,
     attachments: tuple[str, ...] = (),
+    source_uid: str | None = None,
+    from_addr: str = "sender@example.com",
 ) -> EmailItem:
     return EmailItem(
         account=account,
         message_id=message_id,
-        from_addr="sender@example.com",
+        from_addr=from_addr,
         from_name="Sender",
         to_addrs=("to@example.com",),
         subject=subject,
@@ -175,6 +189,7 @@ def _item(
         is_truncated=is_truncated,
         has_attachments=bool(attachments),
         attachment_names=attachments,
+        source_uid=source_uid,
     )
 
 
@@ -1119,8 +1134,262 @@ def test_failed_email_enters_failure_section(settings, tmp_path) -> None:
     assert stats.failed == 1
     assert stats.delivered is True and stats.committed is True
     assert draft.failed_count == 1
-    assert draft.overview == "本轮无重点新邮件，解析失败 1 封。"
+    assert draft.overview == "本轮无重点新邮件，待重试 1 封。"
     assert draft.items[0].status == "failed"
     assert draft.items[0].failure_reason == "llm_timeout"
     assert draft.items[0].summary_points == []
     assert llm.batch_calls == 0
+
+
+def test_failed_retry_succeeds_and_updates_existing_row(settings, tmp_path) -> None:
+    db = tmp_path / "mailbrief.db"
+    original = _item(
+        "<retry@example.com>", source_uid="graph-1", body="original body"
+    )
+    first = _run(
+        settings,
+        db,
+        [FakeSource("outlook", items=(original,))],
+        llm=FakeLLM(summarize_error=LLMError("llm_timeout")),
+        delivery=Collector(),
+    )
+    assert first.failed == 1
+    with Storage(db) as storage:
+        row = storage.connection.execute(
+            "SELECT status, retry_count, source_item_id FROM emails "
+            "WHERE message_id = ?",
+            ("<retry@example.com>",),
+        ).fetchone()
+        assert row["status"] == "failed"
+        assert row["retry_count"] == 1
+        assert row["source_item_id"] == "graph-1"
+
+    refetched = _item(
+        "<retry@example.com>", source_uid="graph-1", body="refetched body"
+    )
+    source = FakeSource(
+        "outlook", items=(), retry_items={"graph-1": refetched}
+    )
+    collector = Collector()
+    llm = FakeLLM(summary_points=("recovered",))
+    second = _run(
+        settings,
+        db,
+        [source],
+        llm=llm,
+        delivery=_collector_delivery(collector),
+    )
+    assert second.total == 1
+    assert second.retried == 1
+    assert second.summarized == 1
+    assert second.failed == 0
+    assert source.retry_calls == ["graph-1"]
+    draft = collector.drafts[0]
+    assert draft.items[0].status == "summarized"
+    assert draft.items[0].summary_points == ["recovered"]
+    with Storage(db) as storage:
+        row = storage.connection.execute(
+            "SELECT status, retry_count, category, ai_summary, briefing_id "
+            "FROM emails WHERE message_id = ?",
+            ("<retry@example.com>",),
+        ).fetchone()
+        assert row["status"] == "summarized"
+        assert row["retry_count"] == 1
+        assert row["category"] == "info"
+        assert json.loads(row["ai_summary"])["summary_points"] == ["recovered"]
+        assert row["briefing_id"] == second.briefing_id
+
+
+def test_retry_failure_hits_limit_then_stops_retrying(settings, tmp_path) -> None:
+    db = tmp_path / "mailbrief.db"
+    original = _item("<retry@example.com>", source_uid="graph-1")
+    _run(
+        settings,
+        db,
+        [FakeSource("outlook", items=(original,))],
+        llm=FakeLLM(summarize_error=LLMError("llm_timeout")),
+        delivery=Collector(),
+    )
+
+    refetched = _item("<retry@example.com>", source_uid="graph-1")
+    for expected_count in (2, 3):
+        source = FakeSource(
+            "outlook", items=(), retry_items={"graph-1": refetched}
+        )
+        collector = Collector()
+        stats = _run(
+            settings,
+            db,
+            [source],
+            llm=FakeLLM(summarize_error=LLMError("llm_timeout")),
+            delivery=_collector_delivery(collector),
+        )
+        assert source.retry_calls == ["graph-1"]
+        assert stats.failed == 1
+        with Storage(db) as storage:
+            row = storage.connection.execute(
+                "SELECT status, retry_count FROM emails "
+                "WHERE message_id = ?",
+                ("<retry@example.com>",),
+            ).fetchone()
+            assert row["retry_count"] == expected_count
+        if expected_count == 2:
+            assert row["status"] == "failed"
+            assert "已连续失败" not in BriefingRenderer().render_html(
+                collector.drafts[0]
+            )
+        else:
+            assert row["status"] == "permanently_failed"
+            assert stats.retry_exhausted == 1
+            text = BriefingRenderer().render_html(collector.drafts[0])
+            assert (
+                "已连续失败 3 轮，后续不再自动重试，请前往原邮箱查看"
+                in text
+            )
+
+    final_source = FakeSource(
+        "outlook", items=(), retry_items={"graph-1": refetched}
+    )
+    final_collector = Collector()
+    final = _run(
+        settings,
+        db,
+        [final_source],
+        llm=FakeLLM(),
+        delivery=_collector_delivery(final_collector),
+    )
+    assert final_source.retry_calls == []
+    assert final.total == 0
+    assert final.failed == 0
+    assert final_collector.drafts[0].overview == "本轮没有新邮件。"
+    with Storage(db) as storage:
+        row = storage.connection.execute(
+            "SELECT status, retry_count FROM emails WHERE message_id = ?",
+            ("<retry@example.com>",),
+        ).fetchone()
+        assert row["status"] == "permanently_failed"
+        assert row["retry_count"] == 3
+
+
+def test_deleted_source_message_marks_permanently_failed(settings, tmp_path) -> None:
+    db = tmp_path / "mailbrief.db"
+    original = _item("<gone@example.com>", source_uid="graph-gone")
+    _run(
+        settings,
+        db,
+        [FakeSource("outlook", items=(original,))],
+        llm=FakeLLM(summarize_error=LLMError("llm_timeout")),
+        delivery=Collector(),
+    )
+
+    source = FakeSource(
+        "outlook", items=(), retry_items={"graph-gone": None}
+    )
+    collector = Collector()
+    stats = _run(
+        settings,
+        db,
+        [source],
+        llm=FakeLLM(),
+        delivery=_collector_delivery(collector),
+    )
+    assert source.retry_calls == ["graph-gone"]
+    assert stats.total == 0
+    assert stats.failed == 0
+    assert collector.drafts[0].overview == "本轮没有新邮件。"
+    with Storage(db) as storage:
+        row = storage.connection.execute(
+            "SELECT status, retry_count FROM emails WHERE message_id = ?",
+            ("<gone@example.com>",),
+        ).fetchone()
+        assert row["status"] == "permanently_failed"
+        assert row["retry_count"] == 1
+
+
+def test_folded_group_failure_is_displayed_once(settings, tmp_path) -> None:
+    db = tmp_path / "mailbrief.db"
+    items = (
+        _item(
+            "<storm-1@example.com>",
+            subject="Alert storm",
+            received_at=10,
+            source_uid="graph-1",
+        ),
+        _item(
+            "<storm-2@example.com>",
+            subject="Alert storm",
+            received_at=20,
+            source_uid="graph-2",
+        ),
+    )
+    llm = FakeLLM(summarize_error=LLMError("llm_timeout"))
+    collector = Collector()
+    stats = _run(
+        settings,
+        db,
+        [FakeSource("outlook", items=items)],
+        llm=llm,
+        delivery=_collector_delivery(collector),
+    )
+    assert stats.failed == 2
+    assert stats.folded_groups == 1
+    assert stats.folded_emails == 1
+    assert len(llm.calls) == 1
+    draft = collector.drafts[0]
+    assert len(draft.items) == 1
+    assert draft.items[0].status == "failed"
+    with Storage(db) as storage:
+        rows = storage.connection.execute(
+            "SELECT status, retry_count FROM emails ORDER BY message_id"
+        ).fetchall()
+        assert [row["status"] for row in rows] == ["failed", "failed"]
+        assert [row["retry_count"] for row in rows] == [1, 1]
+
+
+def test_folded_group_success_is_displayed_once(settings, tmp_path) -> None:
+    items = (
+        _item(
+            "<ok-storm-1@example.com>",
+            subject="Status update",
+            received_at=10,
+            source_uid="graph-1",
+        ),
+        _item(
+            "<ok-storm-2@example.com>",
+            subject="Status update",
+            received_at=20,
+            source_uid="graph-2",
+        ),
+    )
+    llm = FakeLLM(summary_points=("done",))
+    collector = Collector()
+    stats = _run(
+        settings,
+        tmp_path / "mailbrief.db",
+        [FakeSource("outlook", items=items)],
+        llm=llm,
+        delivery=_collector_delivery(collector),
+    )
+    assert stats.summarized == 2
+    assert stats.folded_groups == 1
+    assert stats.folded_emails == 1
+    assert len(llm.calls) == 1
+    draft = collector.drafts[0]
+    assert len(draft.items) == 1
+    assert draft.items[0].folded_count == 2
+    assert draft.items[0].summary_points[-1].endswith("（同主题共 2 封）")
+
+
+def test_retry_rounds_one_marks_first_failure_permanent(settings, tmp_path) -> None:
+    tuned = replace(settings, llm_retry_rounds=1)
+    collector = Collector()
+    stats = _run(
+        tuned,
+        tmp_path / "mailbrief.db",
+        [FakeSource("outlook", items=(_item("<one@example.com>", source_uid="g1"),))],
+        llm=FakeLLM(summarize_error=LLMError("llm_timeout")),
+        delivery=_collector_delivery(collector),
+    )
+    assert stats.retry_exhausted == 1
+    text = BriefingRenderer().render_html(collector.drafts[0])
+    assert "已连续失败 1 轮，后续不再自动重试，请前往原邮箱查看" in text

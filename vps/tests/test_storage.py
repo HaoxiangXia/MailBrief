@@ -94,12 +94,18 @@ def test_schema_is_wal_and_has_no_body_column(tmp_path: Path) -> None:
                 "SELECT name FROM sqlite_master WHERE type = 'index'"
             )
         }
-        assert {"idx_emails_briefing", "idx_emails_received"} <= indexes
+        assert {
+            "idx_emails_briefing",
+            "idx_emails_received",
+            "idx_emails_retry",
+        } <= indexes
         email_columns = {
             row[1] for row in conn.execute("PRAGMA table_info(emails)")
         }
         assert "body_text" not in email_columns
         assert "message_id" in email_columns
+        assert "source_item_id" in email_columns
+        assert "retry_count" in email_columns
     finally:
         conn.close()
 
@@ -318,5 +324,114 @@ def test_ai_summary_roundtrip_and_v2_plain_text_compatibility(
         }
         # v2 rows stored plain text in the same TEXT column and stay readable.
         assert rows["<legacy@example.com>"] == "summary"
+    finally:
+        storage.close()
+
+
+def test_old_database_is_migrated_in_place(tmp_path: Path) -> None:
+    db = tmp_path / "old.db"
+    conn = sqlite3.connect(db)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE emails (
+                id TEXT PRIMARY KEY,
+                message_id TEXT UNIQUE NOT NULL,
+                source_account TEXT NOT NULL,
+                from_addr TEXT NOT NULL,
+                from_name TEXT,
+                subject TEXT,
+                has_attachments INTEGER NOT NULL DEFAULT 0,
+                attachment_names TEXT,
+                received_at INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                category TEXT,
+                ai_summary TEXT,
+                briefing_id TEXT,
+                processed_at INTEGER NOT NULL
+            );
+            INSERT INTO emails (
+                id, message_id, source_account, from_addr, received_at,
+                status, processed_at
+            ) VALUES (
+                'old-id', '<old@example.com>', 'outlook', 'a@example.com',
+                1, 'failed', 1
+            );
+            """
+        )
+    finally:
+        conn.close()
+
+    storage = Storage(db)
+    try:
+        columns = {
+            row["name"]
+            for row in storage.connection.execute("PRAGMA table_info(emails)")
+        }
+        assert {"source_item_id", "retry_count"} <= columns
+        indexes = {
+            row["name"]
+            for row in storage.connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'"
+            )
+        }
+        assert "idx_emails_retry" in indexes
+        row = storage.connection.execute(
+            "SELECT status, source_item_id, retry_count FROM emails "
+            "WHERE message_id = ?",
+            ("<old@example.com>",),
+        ).fetchone()
+        assert row is not None
+        assert row["status"] == "failed"
+        assert row["source_item_id"] is None
+        assert row["retry_count"] == 0
+    finally:
+        storage.close()
+
+
+def test_failed_retry_query_and_transactional_update(tmp_path: Path) -> None:
+    storage = Storage(tmp_path / "mailbrief.db")
+    try:
+        storage.commit(
+            _briefing("b1"),
+            [
+                replace(
+                    _email("<retry@example.com>", status="failed"),
+                    source_item_id="graph-1",
+                    retry_count=1,
+                ),
+                replace(
+                    _email("<terminal@example.com>", status="failed"),
+                    source_item_id="graph-2",
+                    retry_count=3,
+                ),
+            ],
+        )
+        retryable = storage.failed_emails_to_retry(3)
+        assert [row.message_id for row in retryable] == ["<retry@example.com>"]
+        assert retryable[0].source_item_id == "graph-1"
+
+        updated = replace(
+            retryable[0],
+            status="summarized",
+            category="info",
+            ai_summary=serialize_ai_summary(["ok"]),
+            retry_count=1,
+        )
+        result = storage.commit(
+            _briefing("b2"), [], [], retry_updates=[updated]
+        )
+        assert result.retry_updates == 1
+        row = storage.connection.execute(
+            "SELECT status, category, ai_summary, briefing_id, retry_count "
+            "FROM emails WHERE message_id = ?",
+            ("<retry@example.com>",),
+        ).fetchone()
+        assert row is not None
+        assert row["status"] == "summarized"
+        assert row["category"] == "info"
+        assert json.loads(row["ai_summary"])["summary_points"] == ["ok"]
+        assert row["briefing_id"] == "b2"
+        assert row["retry_count"] == 1
     finally:
         storage.close()

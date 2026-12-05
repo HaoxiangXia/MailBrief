@@ -19,6 +19,7 @@ _EXPORTS = {
     "LockError": ("mailbrief.lock", "LockError"),
     "Pipeline": ("mailbrief.pipeline", "Pipeline"),
     "ProcessLock": ("mailbrief.lock", "ProcessLock"),
+    "RawEmail": ("mailbrief.sources.base", "RawEmail"),
     "RunStats": ("mailbrief.pipeline", "RunStats"),
     "Settings": ("mailbrief.config", "Settings"),
     "TelegramClient": ("mailbrief.telegram", "TelegramClient"),

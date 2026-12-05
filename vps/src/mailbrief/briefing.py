@@ -56,7 +56,7 @@ ACTION_HEADER = "🔴 待办 / 需回复"
 IMPORTANT_HEADER = "🟡 重要通知"
 INFO_HEADER = "🔵 一般资讯"
 PRIVACY_HEADER = "🔒 隐私保护已跳过"
-FAILED_HEADER = "⚠️ 异常未解析提醒"
+FAILED_HEADER = "⏳ 待总结邮件（下次定时重试）"
 TRUNCATED_MARKER = "✂️ 原邮件过大已截断"
 
 _ESC = html.escape
@@ -335,6 +335,21 @@ def _display_subject(item: "DisplayItem", private: bool) -> str:
     return mask_privacy_subject(subject) if private else subject
 
 
+def _retry_notice(item: "DisplayItem") -> str:
+    if item.status != "failed":
+        return ""
+    rounds = int(getattr(item, "retry_count", 0) or 0)
+    limit = int(getattr(item, "retry_limit", 0) or 0)
+    exhausted = bool(getattr(item, "retry_exhausted", False))
+    if not exhausted and not (limit > 0 and rounds >= limit):
+        return ""
+    if rounds <= 0:
+        rounds = limit
+    return (
+        f"已连续失败 {rounds} 轮，后续不再自动重试，请前往原邮箱查看"
+    )
+
+
 def item_text(item: "DisplayItem", tz: ZoneInfo) -> str:
     """Full escaped HTML for one display item (no splitting).
 
@@ -350,6 +365,9 @@ def item_text(item: "DisplayItem", tz: ZoneInfo) -> str:
         if item.status == "failed":
             reason = item.failure_reason or "未知原因"
             lines.append(f"原因: {_esc(reason)}")
+            notice = _retry_notice(item)
+            if notice:
+                lines.append(notice)
         else:
             lines.extend(f"• {_esc(point)}" for point in item.summary_points)
             if item.action_item:
@@ -397,6 +415,9 @@ def _item_atoms(
         if item.status == "failed":
             reason = item.failure_reason or "未知原因"
             atoms.extend(_prefix_parts("原因: ", _esc(reason), limit))
+            notice = _retry_notice(item)
+            if notice:
+                atoms.extend(split_html_text(notice, limit))
         else:
             for point in item.summary_points:
                 atoms.extend(_prefix_parts("• ", _esc(point), limit))
@@ -476,7 +497,7 @@ def stats_line(draft: "BriefingDraft") -> str:
         ]
         noise_detail = f"（{' · '.join(parts)}）"
     failed = (
-        f" · 失败 {draft.failed_count}" if draft.failed_count else ""
+        f" · 待重试 {draft.failed_count}" if draft.failed_count else ""
     )
     return (
         f"📊 总数 {draft.total_count} · 总结 {draft.summarized_count} · "

@@ -183,6 +183,32 @@ def test_incremental_fetches_both_folders_and_repeats_prefer() -> None:
     assert all(req.headers["prefer"] == PREFER for req in requests)
 
 
+def test_fetch_item_refetches_by_graph_id_and_handles_deleted() -> None:
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        assert request.headers["prefer"] == PREFER
+        assert request.url.params["$select"] == SELECT
+        if "missing" in request.url.path:
+            return httpx.Response(404, json={"error": {"code": "ErrorItemNotFound"}})
+        return httpx.Response(
+            200,
+            json=_message("<m1@example.com>"),
+        )
+
+    source = _source(handler)
+    item = _run(source.fetch_item("graph-<m1@example.com>"))
+    assert item is not None
+    assert item.message_id == "<m1@example.com>"
+    assert item.source_uid == "graph-<m1@example.com>"
+    assert item.source_item_id == "graph-<m1@example.com>"
+    assert item.body_text == "body text"
+    assert len(requests) == 1
+
+    assert _run(source.fetch_item("missing-id")) is None
+
+
 def test_legacy_string_cursor_runs_inbox_incremental_and_initializes_junk() -> None:
     requests: list[httpx.Request] = []
 

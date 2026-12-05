@@ -162,7 +162,7 @@ def test_twenty_mail_fixture_template_telegram_commit_no_leak(
         assert "🔒 隐私保护已跳过" in joined
         assert "您的信用卡账单" in joined
         assert "Your verification code is [CODE]" in joined
-        assert "⚠️ 异常未解析提醒" in joined
+        assert "⏳ 待总结邮件（下次定时重试）" in joined
         assert "🧭 本轮概览" in joined
         assert "本轮汇总 12 封邮件" in joined
         assert "✅ 待办清单" in joined

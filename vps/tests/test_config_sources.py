@@ -34,6 +34,7 @@ _ENV_KEYS = (
     "QQ_IMAP_MAILBOX",
     "MAILBRIEF_ALERT_COOLDOWN_SECONDS",
     "MAILBRIEF_MAX_EMAILS_PER_RUN",
+    "MAILBRIEF_LLM_RETRY_ROUNDS",
     "MAILBRIEF_DISPLAY_TIMEZONE",
     "MAILBRIEF_TRIGGER_PORT",
     "MAILBRIEF_TRIGGER_TOKEN",
@@ -139,6 +140,16 @@ def test_limits_and_alert_cooldown(monkeypatch) -> None:
     monkeypatch.setenv("MAILBRIEF_ALERT_COOLDOWN_SECONDS", "0")
     assert Settings.from_env().alert_cooldown_seconds == 0
     monkeypatch.setenv("MAILBRIEF_ALERT_COOLDOWN_SECONDS", "-1")
+    with pytest.raises(ConfigError):
+        Settings.from_env()
+
+
+def test_llm_retry_rounds_default_override_and_validation(monkeypatch) -> None:
+    _base_env(monkeypatch)
+    assert Settings.from_env().llm_retry_rounds == 3
+    monkeypatch.setenv("MAILBRIEF_LLM_RETRY_ROUNDS", "5")
+    assert Settings.from_env().llm_retry_rounds == 5
+    monkeypatch.setenv("MAILBRIEF_LLM_RETRY_ROUNDS", "0")
     with pytest.raises(ConfigError):
         Settings.from_env()
 

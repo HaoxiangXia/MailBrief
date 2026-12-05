@@ -387,6 +387,52 @@ class OutlookGraphSource:
             if owns_client:
                 await client.aclose()
 
+    async def fetch_item(self, source_item_id: str) -> EmailItem | None:
+        """Re-fetch one message by Graph id; `None` means it was deleted."""
+        item_id = str(source_item_id or "").strip()
+        if not item_id:
+            return None
+        try:
+            token = await asyncio.to_thread(self._token_provider)
+        except SourceError:
+            raise
+        except Exception as exc:
+            raise SourceError("outlook", "auth_required") from exc
+        if not token:
+            raise SourceError("outlook", "auth_required")
+
+        client = self._client or httpx.AsyncClient(
+            timeout=httpx.Timeout(REQUEST_TIMEOUT)
+        )
+        owns_client = self._client is None
+        url = (
+            f"{self._base_url}/me/messages/{quote(item_id, safe='')}"
+            f"?{urlencode({'$select': SELECT})}"
+        )
+        try:
+            response = await self._request(client, url, token)
+            if response.status_code in (404, 410):
+                return None
+            if response.status_code in (401, 403):
+                raise SourceError("outlook", "auth_expired")
+            if response.status_code != 200:
+                raise SourceError("outlook", f"http_{response.status_code}")
+            row = _json(response)
+            if not isinstance(row, dict) or "@removed" in row:
+                return None
+            return await self._parse_message(client, token, row)
+        finally:
+            if owns_client:
+                await client.aclose()
+
+    # Compatibility aliases for callers that describe the same operation.
+    fetch_by_item_id = fetch_item
+    fetch_by_source_item_id = fetch_item
+    fetch_by_id = fetch_item
+    refetch = fetch_item
+    fetch_raw = fetch_item
+    fetch_raw_email = fetch_item
+
 
 __all__ = [
     "FOLDERS",

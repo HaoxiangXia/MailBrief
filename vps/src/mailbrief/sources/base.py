@@ -34,6 +34,15 @@ class EmailItem:
     size: int = 0
     source_uid: str | None = None
     is_truncated: bool = False
+    # Graph message id / IMAP UID, used only to re-fetch a failed message's
+    # body on a later run. `source_uid` is kept for v2 compatibility.
+    source_item_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.source_item_id is None and self.source_uid is not None:
+            object.__setattr__(self, "source_item_id", self.source_uid)
+        elif self.source_uid is None and self.source_item_id is not None:
+            object.__setattr__(self, "source_uid", self.source_item_id)
 
 
 @dataclass(frozen=True)
@@ -63,6 +72,8 @@ class Source(Protocol):
         max_items: int | None = None,
         known_message_id: KnownMessageId | None = None,
     ) -> SourceFetchResult: ...
+
+    async def fetch_item(self, source_item_id: str) -> EmailItem | None: ...
 
 
 def synthetic_message_id(
@@ -140,9 +151,15 @@ async def fetch_safely(
         )
 
 
+# Some callers refer to a re-fetched message as a raw email. Keeping the
+# alias avoids a parallel model while preserving a clear public name.
+RawEmail = EmailItem
+
+
 __all__ = [
     "EmailItem",
     "KnownMessageId",
+    "RawEmail",
     "Source",
     "SourceError",
     "SourceFetchResult",

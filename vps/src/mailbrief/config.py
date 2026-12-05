@@ -129,6 +129,9 @@ class Settings:
     # LLM budget.
     llm_concurrency: int = 5
     llm_max_attempts: int = 3
+    # Maximum number of runs that may retry an LLM-failed email before it is
+    # marked permanently_failed. The first failure counts as round 1.
+    llm_retry_rounds: int = 3
     llm_backoff_base: float = 0.5
     llm_timeout: float = 60.0
     # Telegram push, manual trigger, process lock.
@@ -228,6 +231,7 @@ class Settings:
             max_emails_per_run=_positive_int("MAILBRIEF_MAX_EMAILS_PER_RUN", 100),
             llm_concurrency=_positive_int("MAILBRIEF_LLM_CONCURRENCY", 5),
             llm_max_attempts=_positive_int("MAILBRIEF_LLM_MAX_ATTEMPTS", 3),
+            llm_retry_rounds=_positive_int("MAILBRIEF_LLM_RETRY_ROUNDS", 3),
             llm_backoff_base=_positive_float("MAILBRIEF_LLM_BACKOFF_BASE", 0.5),
             llm_timeout=_positive_float("MAILBRIEF_LLM_TIMEOUT", 60.0),
             telegram_bot_token=_env("TELEGRAM_BOT_TOKEN", "") or "",

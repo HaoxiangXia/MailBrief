@@ -391,3 +391,25 @@ def test_split_imaplib_response_keeps_size_and_header() -> None:
     assert result.items[0].size == 42
     assert result.items[0].message_id == "<m6@example.com>"
     assert result.items[0].body_text == "hello body"
+
+
+def test_fetch_item_refetches_uid_and_handles_missing() -> None:
+    fake = FakeImap(uids=[6])
+    item = _run(_source(fake).fetch_item("6"))
+    assert item is not None
+    assert item.message_id == "<m6@example.com>"
+    assert item.source_uid == "6"
+    assert item.source_item_id == "6"
+    assert item.body_text == "hello body"
+    assert any("BODY.PEEK[1]<0.65536>" in spec for spec in fake.fetches)
+    assert not any("BODY.PEEK[]" in spec for spec in fake.fetches)
+
+    class Missing(FakeImap):
+        def uid(self, command: str, *args: Any):
+            if command == "FETCH":
+                self.fetches.append(str(args[1]))
+                return "OK", [None]
+            return super().uid(command, *args)
+
+    assert _run(_source(Missing(uids=[6])).fetch_item("6")) is None
+    assert _run(_source(Missing(uids=[6])).fetch_item("not-a-uid")) is None

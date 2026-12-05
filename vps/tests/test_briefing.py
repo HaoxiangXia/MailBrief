@@ -42,6 +42,9 @@ def _item(
     received_at: int | None = None,
     failure_reason: str | None = None,
     folded_count: int = 1,
+    retry_count: int = 0,
+    retry_exhausted: bool = False,
+    retry_limit: int = 3,
 ) -> DisplayItem:
     if points is None:
         points = ["核心结论"] if status == "summarized" else []
@@ -62,6 +65,9 @@ def _item(
         is_truncated=truncated,
         folded_count=folded_count,
         failure_reason=failure_reason,
+        retry_count=retry_count,
+        retry_exhausted=retry_exhausted,
+        retry_limit=retry_limit,
     )
 
 
@@ -160,7 +166,7 @@ def test_ten_segment_order_and_tiered_details() -> None:
         INFO_HEADER,
         PRIVACY_HEADER,
         FAILED_HEADER,
-        "📊 总数 5 · 总结 3 · 隐私跳过 1 · 噪音过滤 1 · 失败 1",
+        "📊 总数 5 · 总结 3 · 隐私跳过 1 · 噪音过滤 1 · 待重试 1",
     ]
     positions = [text.index(header) for header in headers]
     assert positions == sorted(positions)
@@ -385,6 +391,41 @@ def test_failed_item_without_retry_count_is_rendered() -> None:
     assert FAILED_HEADER in text
     assert "LLM dead letter" in text
     assert "原因: llm_schema_error" in text
+
+
+def test_failed_retry_header_and_exhausted_notice() -> None:
+    assert FAILED_HEADER == "⏳ 待总结邮件（下次定时重试）"
+    pending = _item(
+        1,
+        status="failed",
+        category=None,
+        subject="Still retrying",
+        failure_reason="llm_timeout",
+        retry_count=2,
+        retry_limit=3,
+    )
+    exhausted = _item(
+        2,
+        status="failed",
+        category=None,
+        subject="No more retries",
+        failure_reason="llm_timeout",
+        retry_count=3,
+        retry_limit=3,
+    )
+    draft = _draft(
+        [pending, exhausted],
+        total_count=2,
+        failed_count=2,
+    )
+    text = BriefingRenderer().render_html(draft)
+    assert f"<b>{FAILED_HEADER}</b>" in text
+    assert "📊 总数 2 · 总结 0 · 隐私跳过 0 · 噪音过滤 0 · 待重试 2" in text
+    assert text.count("已连续失败 3 轮，后续不再自动重试，请前往原邮箱查看") == 1
+    pending_text = item_text(pending, ZoneInfo("Asia/Shanghai"))
+    exhausted_text = item_text(exhausted, ZoneInfo("Asia/Shanghai"))
+    assert "已连续失败" not in pending_text
+    assert "已连续失败 3 轮" in exhausted_text
 
 
 def test_render_chunks_long_source_errors_respects_small_limit() -> None:

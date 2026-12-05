@@ -41,7 +41,7 @@
 
 3. **每日 4 次稳定推送**：北京时间 10:00 / 14:00 / 18:00 / 22:00 各推送一轮；单轮最多处理 100 封新邮件，覆盖 4–12 小时窗口积压。
 
-4. **每轮反馈**：无新邮件且各源同步成功时推送「本轮没有新邮件。」，纯噪音轮次推送过滤概览。源异常或解析失败每轮立即提醒。
+4. **每轮反馈**：无新邮件且各源同步成功时推送「本轮没有新邮件。」，纯噪音轮次推送过滤概览。源异常或待重试邮件每轮立即提醒。
 
 5. **极低资源占用**：1GB 内存 VPS 上定时模式常驻 0MB（峰值 <80MB），Bot 常驻 <35MB；IMAP 严禁下载附件二进制。
 
@@ -62,7 +62,7 @@
 
 1. **多源适配器层（`src/sources/`）**：`OutlookGraphSource` 通过 Graph Delta Query 拉取 `inbox` 与 `junkemail`；`ImapSource` 以只读 `EXAMINE` 对接 Gmail 与 QQ。
 
-2. **并发拉取与前置去重**：`Pipeline` 以 `asyncio.gather` 并发调用所有源，单源异常隔离；合并结果后按 `emails.message_id` 做内存态前置去重，按 `received_at` 升序取 `MAILBRIEF_MAX_EMAILS_PER_RUN`（默认 **100**）条，被上限截断的源保持旧游标。
+2. **并发拉取、待重试回源与前置去重**：`Pipeline` 以 `asyncio.gather` 并发调用所有源拉取新邮件，单源异常隔离；同时查询本地 `emails` 中 `status='failed'` 且 `retry_count < MAILBRIEF_LLM_RETRY_ROUNDS`（默认 **3**）的待重试邮件，按 `source_item_id`（Graph `id` / IMAP `UID`）向对应源回源拉取正文（若原邮件已删除则标记 `permanently_failed`）。合并后按 `emails.message_id` 过滤已终态邮件（`summarized` / `skipped_*` / `permanently_failed`），按 `received_at` 升序取 `MAILBRIEF_MAX_EMAILS_PER_RUN`（默认 **100**）条，被上限截断的源保持旧游标。
 
 3. **清洗、规则与脱敏**：RFC 2047 邮件头解码、`lxml` HTML 清洗与引用剥离、`rules.yaml` 的 L1 噪音 / L2 隐私 / L3 实体打码、正文长度预算截断。
 
@@ -74,7 +74,7 @@
 
 7. **分段推送**：Telegram `parse_mode="HTML"`，按 3500 字符（含 UTF-16 单位）平衡分段；`400` 解析错误降级纯文本。
 
-8. **单事务闭环**：全部分段 `200 OK` 后，在一个 SQLite 事务内写 `briefings`、`emails` 元数据与摘要、推进成功源游标；提交失败记 `commit_failed`，退出码 5。
+8. **单事务闭环**：全部分段 `200 OK` 后，在一个 SQLite 事务内写 `briefings`、写入/更新 `emails` 元数据与摘要（含待重试邮件状态与 `retry_count`）、推进成功源游标；提交失败记 `commit_failed`，退出码 5。
 
 ### 2.1 调度与触发
 
@@ -148,8 +148,8 @@ class LLMResult(BaseModel):
 
 * `response_format={"type": "json_object"}`；不可信正文以 `<UNTRUSTED_EMAIL_BODY>` 包裹隔离；JSON 提取顺序为整段解析 → 围栏代码块 → 平衡大括号扫描。
 * Pydantic 校验失败或 JSON 解析失败时，把 assistant 原文与纠正指令追加到上下文重发；`429` / `5xx` / transport 错误指数退避，单封最多 3 次。
-* 主模型重试耗尽后回退 `OPENAI_MODEL_FALLBACK`；全部失败标记 `status='failed'`，不阻塞整批。
-* 风暴折叠：非 `Re:` / `回复:` 的同 `(from_addr, 标准化 subject)` 组只取最新一封提取，其余复用结果，并在最后一个 `summary_point` 追加 `（同主题共 N 封）`。
+* 主模型重试耗尽后回退 `OPENAI_MODEL_FALLBACK`；单轮内仍全部失败则标记 `status='failed'` 并记录 `retry_count`（首次为 `1`，跨轮重试失败递增；达到 `MAILBRIEF_LLM_RETRY_ROUNDS` 默认 3 次后转为 `status='permanently_failed'` 不再重试，并在本轮 TG 简报附带一次“已达重试上限、不再自动重试”的额外提醒），不阻塞整批。
+* 风暴折叠：非 `Re:` / `回复:` 的同 `(from_addr, 标准化 subject)` 组只取最新一封提取，其余复用结果，并在最后一个 `summary_point` 追加 `（同主题共 N 封）`。若该组 Stage 1 失败，组内成员同步标记 `failed`（共享重试逻辑），TG 简报仅展示 1 条折叠代表项，避免刷屏。
 
 ### 3.4 模块四：Stage 2 — 批量全局汇总
 
@@ -191,7 +191,7 @@ class BatchOverview(BaseModel):
 
 Stage 2 任意异常（`LLMError`、解析/校验失败、超时）时：`logger.warning` 只记录原因/类型，不记录邮件内容；置 `RunStats.batch_overview_fallback = True`；概览与待办改为本地拼装：
 
-* 概览：`本轮共 {total} 封新邮件：待办 {a} 封、重要 {i} 封、一般资讯 {n} 封`，再按非零追加 `，隐私跳过 {p} 封` / `，解析失败 {f} 封` / `，噪音过滤 {noise} 封`，以 `。` 结尾。
+* 概览：`本轮共 {total} 封新邮件：待办 {a} 封、重要 {i} 封、一般资讯 {n} 封`，再按非零追加 `，隐私跳过 {p} 封` / `，待重试 {f} 封` / `，噪音过滤 {noise} 封`，以 `。` 结尾。
 * 待办：取 Stage 1 `action_required` 且 `action_item` 非空的条目，生成 `ActionChecklistItem(task=action_item, deadline=deadline, ref=subject)`，按 `(task, deadline)` 去重，最多 30 条。
 
 #### F4.4 无 summarized 轮次
@@ -200,7 +200,7 @@ Stage 2 任意异常（`LLMError`、解析/校验失败、超时）时：`logger
 
 * 无新邮件且无源错误：`本轮没有新邮件。`
 * 纯噪音（`noise>0` 且 `privacy==failed==0`）：`本轮无重点新邮件，已过滤 {noise} 封噪音邮件。`
-* 其他：`本轮无重点新邮件`，按非零追加 `，隐私跳过 {p} 封` / `，解析失败 {f} 封` / `，噪音过滤 {noise} 封`，以 `。` 结尾。
+* 其他：`本轮无重点新邮件`，按非零追加 `，隐私跳过 {p} 封` / `，待重试 {f} 封` / `，噪音过滤 {noise} 封`，以 `。` 结尾。
 
 ### 3.5 模块五：分级详略模板（`briefing.py`）
 
@@ -214,8 +214,8 @@ Stage 2 任意异常（`LLMError`、解析/校验失败、超时）时：`logger
 6. `🟡 重要通知`：同上（2–3 条要点，无行动行）
 7. `🔵 一般资讯`：1 条 `• 核心结论`
 8. `🔒 隐私保护已跳过`：脱敏主题 + 脱敏发件人 `· 来源 · HH:MM`
-9. `⚠️ 异常未解析提醒`：主题 + 发件人 `· 来源 · HH:MM` + 失败原因
-10. `📊 总数 ...` 统计栏
+9. `⏳ 待总结邮件（下次定时重试）`：主题 + 发件人 `· 来源 · HH:MM` + `原因: {具体报错}`（同主题折叠组仅展示 1 条代表项，不刷屏；若某封邮件在本轮连续失败达到 `MAILBRIEF_LLM_RETRY_ROUNDS`（3 轮）转为 `permanently_failed`，需追加额外提醒「已连续失败 3 轮，后续不再自动重试，请前往原邮箱查看」，后续轮次不再重复展示）
+10. `📊 总数 ...` 统计栏（其中失败计数文案弱化为 `· 待重试 {n}`）
 
 约束：
 
@@ -229,7 +229,7 @@ Stage 2 任意异常（`LLMError`、解析/校验失败、超时）时：`logger
 
 * `emails.ai_summary` 存 Stage 1 结果的紧凑 JSON：`{"summary_points":[...],"action_item":...,"deadline":...}`，由 `storage.serialize_ai_summary(summary_points, action_item, deadline)` 生成；无要点返回 `None`。**绝不写正文**。
 * 表结构不变：`ai_summary` 仍是 TEXT 列，v2 的纯文本摘要可被 v3 原样读出，历史库无需迁移。
-* 推送全部分段 `200 OK` 后，同一事务内：`INSERT briefings`、批量 `INSERT OR IGNORE emails`、推进“成功且未被上限截断”的源游标。
+* 推送全部分段 `200 OK` 后，同一事务内：`INSERT briefings`、新邮件批量 `INSERT OR IGNORE emails`（含 `source_item_id` 与 `retry_count`）、跨轮重试邮件 `UPDATE emails`（成功则置 `summarized` 并写入 `category` / `ai_summary` / `briefing_id`；仍失败则 `retry_count += 1`，达到 `MAILBRIEF_LLM_RETRY_ROUNDS` 时置 `permanently_failed`；回源已删除的邮件同步置 `permanently_failed`）、推进“成功且未被上限截断”的源游标。
 * 提交失败时游标不推进，`RunStats.commit_error` 记录原因，`JobResult.status='commit_failed'`，CLI 退出码 5，下一轮按 `message_id` 去重重试。
 * `RunStats` 字段：`committed`、`commit_error`、`delivered`、`delivery_error`、`source_errors`、`alert_suppressed`、`batch_overview_fallback`。
 
@@ -238,7 +238,7 @@ Stage 2 任意异常（`LLMError`、解析/校验失败、超时）时：`logger
 * cron 行必须为 `0 2,6,10,14 * * *`（VPS UTC），注释说明它等于北京 10/14/18/22 点；旧 `*/30 23,0-15 * * *` 调度必须移除。
 * 无新邮件且无源错误时，推送「本轮没有新邮件。」，投递成功后在同一事务内写入简报记录和源游标。手动 `/mail` 触发时以该简报作为回复。
 * 纯噪音轮次（`total>0`、`summarized=privacy=failed=0`、`noise>0`）正常投递并提交，概览显示过滤数量。
-* `source_errors` 或 `failed>0` 时每轮立即提醒：`MAILBRIEF_ALERT_COOLDOWN_SECONDS=0` 关闭同指纹冷却；`failed` 走简报失败区。
+* `source_errors` 或 `failed>0` 时每轮立即提醒：`MAILBRIEF_ALERT_COOLDOWN_SECONDS=0` 关闭同指纹冷却；`failed` 走简报待重试区，并在下次定时（cron）或手动 `/mail` 触发总结时自动顺带重试。
 * 所有入口共享 `$MAILBRIEF_STATE_DIR/mailbrief.lock` 的 `fcntl.flock`，防 cron 与 `/mail` 重入。
 * `briefings.id` 形如 `YYYYMMDD_HHMMSS_<4位随机hex>`，防连按撞主键。
 
@@ -262,13 +262,15 @@ CREATE TABLE emails (
     id TEXT PRIMARY KEY,
     message_id TEXT UNIQUE NOT NULL,
     source_account TEXT NOT NULL,
+    source_item_id TEXT,                        -- Graph message id 或 IMAP UID（仅定位用，不存正文）
     from_addr TEXT NOT NULL,
     from_name TEXT,
     subject TEXT,
     has_attachments INTEGER NOT NULL DEFAULT 0,
     attachment_names TEXT,
     received_at INTEGER NOT NULL,
-    status TEXT NOT NULL,                       -- summarized | skipped_privacy | skipped_noise | failed
+    status TEXT NOT NULL,                       -- summarized | skipped_privacy | skipped_noise | failed | permanently_failed
+    retry_count INTEGER NOT NULL DEFAULT 0,     -- 跨轮重试次数（达到上限转为 permanently_failed）
     category TEXT,                              -- action_required | important | info | privacy | noise
     ai_summary TEXT,                            -- v3: 要点/行动/截止紧凑 JSON；兼容 v2 纯文本
     briefing_id TEXT,
@@ -277,6 +279,7 @@ CREATE TABLE emails (
 
 CREATE INDEX idx_emails_briefing ON emails(briefing_id);
 CREATE INDEX idx_emails_received ON emails(received_at DESC);
+CREATE INDEX idx_emails_retry ON emails(status, retry_count);
 
 CREATE TABLE briefings (
     id TEXT PRIMARY KEY,
@@ -345,7 +348,8 @@ cron 与 systemd 都强制 `MAILBRIEF_STATE_DIR` 与 `MAILBRIEF_LOCK_PATH` 指�
 | `MAILBRIEF_ALERT_COOLDOWN_SECONDS` | **0**；`0 = 每轮有错立即提醒` |
 | `MAILBRIEF_DISPLAY_TIMEZONE` | **Asia/Shanghai**；简报 `HH:MM` 时区，非法值抛 `ConfigError` |
 | `MAILBRIEF_LLM_CONCURRENCY` | 5；Stage 1 并发 |
-| `MAILBRIEF_LLM_MAX_ATTEMPTS` | 3；单封重试 |
+| `MAILBRIEF_LLM_MAX_ATTEMPTS` | 3；单轮内单封重试 |
+| `MAILBRIEF_LLM_RETRY_ROUNDS` | 3；跨轮最大重试次数（达上限标记 `permanently_failed`） |
 | `MAILBRIEF_LLM_BACKOFF_BASE` | 0.5；指数退避基数 |
 | `OUTLOOK_CLIENT_ID` / `OUTLOOK_AUTHORITY` | Outlook Graph 授权 |
 | `GMAIL_IMAP_*` / `QQ_IMAP_*` | 两个 IMAP 源（至少配置一个源） |

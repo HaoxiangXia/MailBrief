@@ -360,18 +360,13 @@ class ImapSource:
             )
         return message_id, from_addr, _decode_header(from_name), to_addrs, subject, received_at
 
-    def _fetch_message(self, client: ImapClientLike, uid: int) -> EmailItem:
-        status, data = client.uid(
-            "FETCH",
-            str(uid),
-            "(BODYSTRUCTURE BODY.PEEK[HEADER] RFC822.SIZE)",
-        )
-        if status != "OK":
-            raise SourceError("imap", "fetch_structure_failed")
+    def _parse_fetch_data(
+        self, client: ImapClientLike, uid: int, data: list[Any]
+    ) -> EmailItem | None:
         meta = _response_meta(list(data or []))
         header = _response_bytes(list(data or []))
         if not meta or not header:
-            raise SourceError("imap", "fetch_structure_missing")
+            return None
         structure = _parse_bodystructure(meta.decode("utf-8", "replace"))
         (
             part_id,
@@ -427,6 +422,19 @@ class ImapSource:
             source_uid=str(uid),
             is_truncated=is_truncated,
         )
+
+    def _fetch_message(self, client: ImapClientLike, uid: int) -> EmailItem:
+        status, data = client.uid(
+            "FETCH",
+            str(uid),
+            "(BODYSTRUCTURE BODY.PEEK[HEADER] RFC822.SIZE)",
+        )
+        if status != "OK":
+            raise SourceError("imap", "fetch_structure_failed")
+        item = self._parse_fetch_data(client, uid, list(data or []))
+        if item is None:
+            raise SourceError("imap", "fetch_structure_missing")
+        return item
 
     def _fetch_sync(
         self,
@@ -525,6 +533,53 @@ class ImapSource:
         return await asyncio.to_thread(
             self._fetch_sync, cursor, uidvalidity, last_sync_at, max_items
         )
+
+    def _fetch_item_sync(self, source_item_id: str) -> EmailItem | None:
+        try:
+            uid = int(source_item_id)
+        except (TypeError, ValueError):
+            return None
+        client = self._client_factory()
+        try:
+            status, _ = client.login(
+                self.config.username, self.config.password
+            )
+            if status != "OK":
+                raise SourceError(self.account, "login_failed")
+            status, _ = client.select(self.config.mailbox, readonly=True)
+            if status != "OK":
+                raise SourceError(self.account, "examine_failed")
+            status, data = client.uid(
+                "FETCH",
+                str(uid),
+                "(BODYSTRUCTURE BODY.PEEK[HEADER] RFC822.SIZE)",
+            )
+            if status != "OK":
+                raise SourceError(self.account, "fetch_structure_failed")
+            return self._parse_fetch_data(client, uid, list(data or []))
+        except SourceError:
+            raise
+        except (imaplib.IMAP4.error, OSError, ValueError) as exc:
+            raise SourceError(
+                self.account, f"imap_error:{type(exc).__name__}"
+            ) from exc
+        finally:
+            try:
+                client.logout()
+            except Exception:
+                pass
+
+    async def fetch_item(self, source_item_id: str) -> EmailItem | None:
+        """Re-fetch one IMAP UID; `None` means the message no longer exists."""
+        return await asyncio.to_thread(self._fetch_item_sync, source_item_id)
+
+    # Compatibility aliases for callers that describe the same operation.
+    fetch_by_item_id = fetch_item
+    fetch_by_source_item_id = fetch_item
+    fetch_by_id = fetch_item
+    refetch = fetch_item
+    fetch_raw = fetch_item
+    fetch_raw_email = fetch_item
 
 
 __all__ = ["ImapSource", "MAX_BODY_BYTES"]

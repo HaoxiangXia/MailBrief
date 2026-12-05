@@ -1,5 +1,11 @@
 """v2 mailbox sources."""
 
-from .base import EmailItem, Source, SourceError, SourceFetchResult
+from .base import EmailItem, RawEmail, Source, SourceError, SourceFetchResult
 
-__all__ = ["EmailItem", "Source", "SourceError", "SourceFetchResult"]
+__all__ = [
+    "EmailItem",
+    "RawEmail",
+    "Source",
+    "SourceError",
+    "SourceFetchResult",
+]
